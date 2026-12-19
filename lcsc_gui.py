@@ -108,6 +108,8 @@ class SquareGridPanel(wx.Panel):
         super().__init__(parent)
         self.SetBackgroundColour(UI_BG)
         self._cells: list[wx.Panel] = []
+        self._cell_views: dict[int, wx.Panel] = {}
+        self._maximized: int | None = None
         self.Bind(wx.EVT_SIZE, self._on_size)
 
     def add_cell(self, title: str, factory) -> wx.Window:
@@ -125,9 +127,21 @@ class SquareGridPanel(wx.Panel):
         sbs.Add(view, 1, wx.EXPAND | wx.ALL, 3)
         cell_panel.SetSizer(sbs)
         self._cells.append(cell_panel)
+        self._cell_views[view.GetId()] = cell_panel
         if len(self._cells) == 4:
             self._layout_cells()
         return view
+
+    def toggle_maximize(self, view: wx.Window) -> None:
+        """Expand one preview to the whole grid; double-click again to restore."""
+        cell_panel = self._cell_views.get(view.GetId())
+        if cell_panel is None:
+            return
+        index = next((i for i, cell in enumerate(self._cells) if cell is cell_panel), None)
+        if index is None:
+            return
+        self._maximized = None if self._maximized == index else index
+        self._layout_cells()
 
     def _on_size(self, event):
         self._layout_cells()
@@ -139,6 +153,18 @@ class SquareGridPanel(wx.Panel):
         w, h = self.GetClientSize()
         if w < 40 or h < 40:
             return
+        if self._maximized is not None:
+            for i, cell_panel in enumerate(self._cells):
+                visible = i == self._maximized
+                if cell_panel.IsShown() != visible:
+                    cell_panel.Show(visible)
+            focused = self._cells[self._maximized]
+            focused.SetSize(0, 0, w, h)
+            focused.Layout()
+            return
+        for cell_panel in self._cells:
+            if not cell_panel.IsShown():
+                cell_panel.Show()
         cell = min((w - self.GAP) // 2, (h - self.GAP) // 2)
         cell = max(cell, 60)
         ox = (w - cell * 2 - self.GAP) // 2
@@ -356,7 +382,7 @@ class LcscSearchFrame(wx.Frame):
         right.Add(primary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
         right.Add(secondary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
 
-        grid = SquareGridPanel(panel)
+        grid = self.preview_grid = SquareGridPanel(panel)
         cells = (
             ("实物照片", lambda sb: ProductPhotoPanel(sb), "photo_view"),
             ("3D 预览", lambda sb: Preview3DPanel(sb), "model3d_view"),
@@ -365,6 +391,10 @@ class LcscSearchFrame(wx.Frame):
         )
         for title, factory, attr in cells:
             setattr(self, attr, grid.add_cell(title, factory))
+        self.photo_view.Bind(wx.EVT_LEFT_DCLICK, lambda e: self._toggle_preview_max("photo_view"))
+        self.model3d_view.Bind(wx.EVT_LEFT_DCLICK, lambda e: self._toggle_preview_max("model3d_view"))
+        self.photo_view.SetToolTip("双击放大到整个预览区，再次双击还原")
+        self.model3d_view.SetToolTip("双击放大到整个预览区，再次双击还原")
         right.Add(grid, 1, wx.EXPAND | wx.ALL, 4)
         body.Add(right, 6, wx.EXPAND | wx.RIGHT | wx.TOP | wx.BOTTOM, 6)
 
@@ -397,6 +427,11 @@ class LcscSearchFrame(wx.Frame):
             view.SetPage(SVG_HTML.format(bg="#ffffff", svg=""), "")
             return view
         return FallbackSvgPanel(parent)
+
+    def _toggle_preview_max(self, attr: str) -> None:
+        view = getattr(self, attr, None)
+        if view is not None:
+            self.preview_grid.toggle_maximize(view)
 
     def _set_status_font(self):
         self.status.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
