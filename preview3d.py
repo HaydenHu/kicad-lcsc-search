@@ -1,0 +1,396 @@
+"""Lightweight 3D preview of EasyEDA component models, using wx.DC only.
+
+EasyEDA's 3D endpoint returns an OBJ-like text where every three ``v`` lines
+form one triangle, immediately followed by a ``newmtl`` block carrying the
+triangle's diffuse colour (``Kd``).  Standard OBJ ``f`` / ``usemtl`` files are
+also supported.  No OpenGL, numpy or matplotlib is needed: the panel projects
+and shades the triangles itself (painter's algorithm), which works reliably
+inside KiCad's embedded wxPython plugin environment.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+try:
+    import numpy as np
+except ImportError:  # numpy is optional; painter's algorithm is the fallback
+    np = None
+
+try:
+    import wx
+except ImportError:  # allows parsing/unit-testing without wxPython
+    wx = None
+
+
+@dataclass
+class Triangle:
+    verts: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]
+    color: tuple[float, float, float]  # 0..1 RGB
+
+
+def parse_easyeda_obj(text: str) -> list[Triangle]:
+    """Parse EasyEDA / OBJ 3D text into normalised coloured triangles.
+
+    EasyEDA 导出的 OBJ 有两种写法，这里都支持：
+      1. 标准索引 OBJ（常见）：先列出所有 ``v`` 顶点，随后 ``usemtl`` + ``f``
+         面用 1-based 索引引用顶点；``newmtl``/``Kd``/``endmtl`` 定义材质颜色。
+      2. 旧式三角流：每三条 ``v`` 直接构成一个三角形，紧随其后的材质块给它上色。
+
+    旧实现把两种情况混在一起，会把材质定义块之间的普通顶点误当成三角形，
+    导致模型出现大量横穿的“破面”。这里先按标准索引解析，只有完全没有 ``f``
+    行时才回退到旧式三角流。
+    """
+    if not text:
+        return []
+    vertices: list[tuple[float, float, float]] = []
+    faces: list[tuple[list[int], str]] = []           # (三个顶点索引, usemtl 名称)
+    materials: dict[str, tuple[float, float, float]] = {}
+    current_mtl: tuple[float, float, float] = (0.78, 0.80, 0.84)
+    mtl_name = ""
+    use_name = ""
+    # 旧式三角流用：每三个 v 构成一个三角形，紧随其后的材质块给它上色
+    triple_buf: list[int] = []
+    triple_faces: list[list[int]] = []
+    triple_colors: list[tuple[float, float, float] | None] = []
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        tag = parts[0]
+        if tag == "v" and len(parts) >= 4:
+            try:
+                vertices.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            except ValueError:
+                continue
+            triple_buf.append(len(vertices))  # 1-based 索引
+            if len(triple_buf) == 3:
+                triple_faces.append(list(triple_buf))
+                triple_colors.append(None)
+                triple_buf = []
+            continue
+        if tag == "f" and len(parts) >= 4:
+            try:
+                idxs = [int(tok.split("/")[0]) for tok in parts[1:4]]
+            except ValueError:
+                continue
+            faces.append((idxs, use_name))
+            continue
+        if tag == "newmtl":
+            mtl_name = parts[1] if len(parts) > 1 else ""
+            current_mtl = (0.78, 0.80, 0.84)
+            continue
+        if tag == "Kd" and len(parts) >= 4:
+            try:
+                current_mtl = (
+                    max(0.0, min(1.0, float(parts[1]))),
+                    max(0.0, min(1.0, float(parts[2]))),
+                    max(0.0, min(1.0, float(parts[3]))),
+                )
+            except ValueError:
+                pass
+            continue
+        if tag == "usemtl":
+            use_name = parts[1] if len(parts) > 1 else ""
+            continue
+        if tag == "endmtl":
+            if mtl_name:
+                materials[mtl_name] = current_mtl
+            # 旧式格式：材质块紧跟在三角形之后，给最近一个未上色的三角形赋色
+            for ci in range(len(triple_colors) - 1, -1, -1):
+                if triple_colors[ci] is None:
+                    triple_colors[ci] = current_mtl
+                    break
+            continue
+
+    if not vertices:
+        return []
+
+    # 有 f 行 -> 标准索引 OBJ；否则回退到每三条 v 一个三角形的旧格式
+    indexed = bool(faces)
+    source = faces if indexed else triple_faces
+    if not source:
+        return []
+
+    xs = [v[0] for v in vertices]
+    ys = [v[1] for v in vertices]
+    zs = [v[2] for v in vertices]
+    cx, cy, cz = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, (min(zs) + max(zs)) / 2
+    span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1e-6)
+
+    def norm(idx: int) -> tuple[float, float, float] | None:
+        i = idx - 1
+        if i < 0 or i >= len(vertices):
+            return None
+        x, y, z = vertices[i]
+        return ((x - cx) / span, (y - cy) / span, (z - cz) / span)
+
+    default = (0.78, 0.80, 0.84)
+    triangles: list[Triangle] = []
+    if indexed:
+        # source = [(idxs, usemtl_name), ...]
+        for idxs, name in source:
+            vs = [norm(i) for i in idxs]
+            if any(v is None for v in vs):
+                continue
+            if len({tuple(v) for v in vs}) < 3:  # 跳过退化面
+                continue
+            color = materials.get(name, default)
+            triangles.append(Triangle((vs[0], vs[1], vs[2]), color))  # type: ignore[arg-type]
+    else:
+        # source = [idxs, ...]，颜色来自紧随其后的材质块
+        for idxs, color in zip(source, triple_colors):
+            vs = [norm(i) for i in idxs]
+            if any(v is None for v in vs):
+                continue
+            if len({tuple(v) for v in vs}) < 3:
+                continue
+            triangles.append(Triangle((vs[0], vs[1], vs[2]), color or default))  # type: ignore[arg-type]
+    return triangles
+
+
+_PanelBase = wx.Panel if wx is not None else object  # type: ignore[attr-defined]
+
+
+class Preview3DPanel(_PanelBase):
+    """Interactive 3D preview canvas (drag to rotate, wheel to zoom, right-click reset)."""
+
+    def __init__(self, parent):
+        super().__init__(parent, style=wx.BORDER_SUNKEN)
+        self.triangles: list[Triangle] = []
+        self.yaw = 35.0
+        self.pitch = -28.0
+        self.zoom = 1.0
+        self._dragging = False
+        self._last = (0, 0)
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.SetMinSize((280, 240))
+        self.Bind(wx.EVT_PAINT, self._on_paint)
+        self.Bind(wx.EVT_LEFT_DOWN, self._on_down)
+        self.Bind(wx.EVT_LEFT_UP, self._on_up)
+        self.Bind(wx.EVT_MOTION, self._on_motion)
+        self.Bind(wx.EVT_MOUSEWHEEL, self._on_wheel)
+        self.Bind(wx.EVT_RIGHT_DOWN, self._on_reset)
+        self.Bind(wx.EVT_SIZE, lambda _e: self.Refresh())
+
+    def set_model(self, obj_text: str) -> None:
+        self.triangles = parse_easyeda_obj(obj_text)
+        self.zoom = 1.0
+        self.Refresh()
+
+    def clear(self) -> None:
+        self.triangles = []
+        self.Refresh()
+
+    @property
+    def has_model(self) -> bool:
+        return bool(self.triangles)
+
+    def reset_view(self) -> None:
+        self.yaw, self.pitch, self.zoom = 35.0, -28.0, 1.0
+        self.Refresh()
+
+    def _on_down(self, event):
+        self._dragging = True
+        self._last = event.GetPosition()
+        self.CaptureMouse()
+        event.Skip()
+
+    def _on_up(self, event):
+        self._dragging = False
+        if self.HasCapture():
+            self.ReleaseMouse()
+        event.Skip()
+
+    def _on_motion(self, event):
+        if self._dragging:
+            x, y = event.GetPosition()
+            dx, dy = x - self._last[0], y - self._last[1]
+            self.yaw += dx * 0.7
+            self.pitch = max(-89.0, min(89.0, self.pitch + dy * 0.7))
+            self._last = (x, y)
+            self.Refresh()
+        event.Skip()
+
+    def _on_wheel(self, event):
+        factor = 1.15 if event.GetWheelRotation() > 0 else 1 / 1.15
+        self.zoom = max(0.25, min(8.0, self.zoom * factor))
+        self.Refresh()
+        event.Skip()
+
+    def _on_reset(self, event):
+        self.reset_view()
+        event.Skip()
+
+    def _on_paint(self, _event):
+        dc = wx.AutoBufferedPaintDC(self)
+        w, h = self.GetClientSize()
+        bg = self.GetBackgroundColour()
+        dc.SetBackground(wx.Brush(bg))
+        dc.Clear()
+        # 淡网格背景，让 3D 区域更有立体感
+        grid = wx.Colour(
+            min(255, bg.Red() + 12), min(255, bg.Green() + 12), min(255, bg.Blue() + 12)
+        )
+        dc.SetPen(wx.Pen(grid, 1))
+        for gx in range(0, w, 36):
+            dc.DrawLine(gx, 0, gx, h)
+        for gy in range(0, h, 36):
+            dc.DrawLine(0, gy, w, gy)
+        if not self.triangles or w < 20 or h < 20:
+            dc.SetTextForeground(wx.Colour(140, 152, 168))
+            dc.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+            text = "暂无 3D 模型"
+            tw, th = dc.GetTextExtent(text)
+            dc.DrawText(text, ((w - tw) // 2, (h - th) // 2))
+            return
+
+        if np is not None:
+            self._render_zbuffer(dc, w, h)
+        else:
+            self._render_painter(dc, w, h)
+
+    def _render_zbuffer(self, dc, w: int, h: int) -> None:
+        """Rasterise with a per-pixel depth buffer (numpy).
+
+        A depth buffer resolves occlusions correctly regardless of triangle
+        winding order, so closed solids never show interior/back faces bleeding
+        through — the "broken/transparent faces" artifact of a painter's-algo
+        sort.  Sub-pixel triangles are dropped and the face count capped to keep
+        drag-to-rotate interactive (a 97k-face model renders in well under a
+        second).
+        """
+        np = globals()["np"]
+        V = np.array([t.verts for t in self.triangles], dtype=np.float64)  # (n,3,3)
+        C = np.array([t.color for t in self.triangles], dtype=np.float64)  # (n,3)
+
+        yaw = math.radians(self.yaw)
+        pitch = math.radians(self.pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        x, y, z = V[:, :, 0], V[:, :, 1], V[:, :, 2]
+        x1 = x * cy - y * sy
+        y1 = x * sy + y * cy
+        z1 = z
+        y2 = y1 * cp - z1 * sp
+        z2 = y1 * sp + z1 * cp
+
+        scale = min(w, h) * 0.40 * self.zoom
+        SX = w / 2.0 + x1 * scale
+        SY = h / 2.0 - z2 * scale
+        DEP = y2  # larger depth = closer to camera
+
+        ax, ay = SX[:, 0], SY[:, 0]
+        bx, by = SX[:, 1], SY[:, 1]
+        cx2, cy2 = SX[:, 2], SY[:, 2]
+        area2 = np.abs((bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax))
+        # Keep faces covering at least ~0.25 px; cap the count for speed.
+        keep = area2 >= 0.5
+        idx = np.nonzero(keep)[0]
+        if idx.size > 30000:
+            idx = idx[np.argsort(-area2[idx])[:30000]]
+        if idx.size == 0:
+            return
+
+        u = V[:, 1] - V[:, 0]
+        v = V[:, 2] - V[:, 0]
+        nx = u[:, 1] * v[:, 2] - u[:, 2] * v[:, 1]
+        ny = u[:, 2] * v[:, 0] - u[:, 0] * v[:, 2]
+        nz = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+        nlen = np.sqrt(nx * nx + ny * ny + nz * nz)
+        nlen[nlen == 0] = 1.0
+        light = np.array([0.35, 0.45, 0.82])
+        light /= np.linalg.norm(light)
+        shade = np.abs((nx * light[0] + ny * light[1] + nz * light[2]) / nlen)
+        shade = 0.48 + 0.52 * shade
+        COL = np.clip(C * shade[:, None] * 255, 0, 255).astype(np.uint8)
+
+        zbuf = np.full((h, w), -1e9)
+        bg_rgb = self.GetBackgroundColour()
+        img = np.empty((h, w, 3), dtype=np.uint8)
+        img[:, :, 0] = bg_rgb.Red()
+        img[:, :, 1] = bg_rgb.Green()
+        img[:, :, 2] = bg_rgb.Blue()
+
+        for i in idx:
+            axf, ayf = SX[i, 0], SY[i, 0]
+            bxf, byf = SX[i, 1], SY[i, 1]
+            cxf, cyf = SX[i, 2], SY[i, 2]
+            x0 = max(0, int(math.floor(min(axf, bxf, cxf))))
+            x1i = min(w - 1, int(math.ceil(max(axf, bxf, cxf))))
+            y0 = max(0, int(math.floor(min(ayf, byf, cyf))))
+            y1i = min(h - 1, int(math.ceil(max(ayf, byf, cyf))))
+            if x1i < x0 or y1i < y0:
+                continue
+            ar = (bxf - axf) * (cyf - ayf) - (byf - ayf) * (cxf - axf)
+            if abs(ar) < 1e-9:
+                continue
+            yy, xx = np.mgrid[y0:y1i + 1, x0:x1i + 1]
+            px = xx + 0.5
+            py = yy + 0.5
+            w0 = ((bxf - px) * (cyf - py) - (byf - py) * (cxf - px)) / ar
+            w1 = ((cxf - px) * (ayf - py) - (cyf - py) * (axf - px)) / ar
+            w2 = 1.0 - w0 - w1
+            mask = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+            if not mask.any():
+                continue
+            dep = w0 * DEP[i, 0] + w1 * DEP[i, 1] + w2 * DEP[i, 2]
+            sub_z = zbuf[y0:y1i + 1, x0:x1i + 1]
+            sub_img = img[y0:y1i + 1, x0:x1i + 1]
+            upd = mask & (dep > sub_z)
+            if upd.any():
+                sub_z[upd] = dep[upd]
+                sub_img[upd] = COL[i]
+
+        wximg = wx.Image(w, h)
+        wximg.SetData(img.tobytes())
+        dc.DrawBitmap(wximg.ConvertToBitmap(), 0, 0)
+
+    def _render_painter(self, dc, w: int, h: int) -> None:
+        """Fallback painter's-algorithm renderer (used only when numpy is absent)."""
+        yaw = math.radians(self.yaw)
+        pitch = math.radians(self.pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+
+        def rotate(v):
+            x, y, z = v
+            x1, y1, z1 = x * cy - y * sy, x * sy + y * cy, z
+            y2, z2 = y1 * cp - z1 * sp, y1 * sp + z1 * cp
+            return (x1, z2, y2)
+
+        scale = min(w, h) * 0.40 * self.zoom
+        cx, cy_s = w / 2.0, h / 2.0
+        light = (0.35, 0.45, 0.82)
+        llen = math.sqrt(sum(c * c for c in light))
+        light = tuple(c / llen for c in light)
+
+        projected = []
+        for tri in self.triangles:
+            r = [rotate(v) for v in tri.verts]
+            a, b, c = r
+            u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+            v = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+            nx, ny, nz = (
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            )
+            nlen = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+            shade = abs((nx * light[0] + ny * light[1] + nz * light[2]) / nlen)
+            shade = 0.48 + 0.52 * shade
+            col = tuple(int(max(0, min(255, ch * shade * 255))) for ch in tri.color)
+            pts = [(int(cx + p[0] * scale), int(cy_s - p[1] * scale)) for p in r]
+            depth = (a[2] + b[2] + c[2]) / 3.0
+            projected.append((depth, pts, col))
+
+        if not projected:
+            return
+        projected.sort(key=lambda item: item[0])
+        for _depth, pts, col in projected:
+            dc.SetBrush(wx.Brush(wx.Colour(*col)))
+            dc.SetPen(wx.Pen(wx.Colour(*col), 1))
+            dc.DrawPolygon(pts)

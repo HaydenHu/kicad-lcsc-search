@@ -1,0 +1,22 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.lcsc.kicad.search",
+  "name": "LCSC / EasyEDA Library Search",
+  "description": "Search LCSC / EasyEDA parts with symbol, footprint and 3D previews; place into KiCad 11 schematic or PCB via IPC API, or save into KiCad symbol and footprint libraries.",
+  "runtime": {
+    "type": "python",
+    "min_version": "3.9"
+  },
+  "actions": [
+    {
+      "identifier": "lcsc_search",
+      "name": "LCSC / EasyEDA Search",
+      "description": "Search LCSC / EasyEDA components, preview symbol, footprint and 3D model, place into schematic or PCB or save to local KiCad libraries",
+      "show-button": true,
+      "scopes": ["schematic", "pcb", "symbol", "footprint"],
+      "entrypoint": "lcsc_action.py",
+      "icons-light": ["icon_light_24.png", "icon_light_48.png"],
+      "icons-dark": ["icon_dark_24.png", "icon_dark_48.png"]
+    }
+  ]
+}

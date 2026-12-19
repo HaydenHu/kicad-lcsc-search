@@ -1,0 +1,619 @@
+"""Data access layer for LCSC (立创商城) and EasyEDA (立创 EDA) component libraries.
+
+All endpoints used here are the public, key-free endpoints also used by
+easyeda2kicad.  No LCSC API key / login is required for searching, previewing
+or downloading symbol/footprint/3D data.
+
+Search sources:
+  * "lcsc"     - 立创商城 / JLCPCB SMT parts (stock, price, basic/extended)
+  * "easyeda"  - 立创 EDA 器件库 (system library, including community parts)
+
+Both sources are normalised into :class:`PartInfo` whose ``lcsc`` field is a
+C-number (e.g. ``C25804``).  Symbol/footprint/3D data is always resolved
+through the EasyEDA component API keyed by that C-number (or by UUID for
+community-only parts).
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+from easyeda2kicad.easyeda.easyeda_api import EasyedaApi
+from easyeda2kicad.easyeda.easyeda_importer import Easyeda3dModelImporter
+from easyeda2kicad.easyeda.easyeda_svg_renderer import (
+    render_footprint_svg,
+    render_symbol_svg,
+)
+
+SOURCE_LCSC = "lcsc"
+SOURCE_EASYEDA = "easyeda"
+
+EASYEDA_SEARCH_URLS = (
+    "https://lceda.cn/api/components/search",
+    "https://easyeda.com/api/components/search",
+)
+EASYEDA_COMPONENT_URL = "https://easyeda.com/api/components/{uuid}"
+SVG_URLS = (
+    "https://lceda.cn/api/products/{lcsc_id}/svgs",
+    "https://easyeda.com/api/products/{lcsc_id}/svgs",
+)
+JLCPCB_SEARCH_API = (
+    "https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList"
+)
+
+# An arbitrary (but stable) anonymous browser identifier expected by the
+# EasyEDA component search endpoint.
+SEARCH_UID = "0819f05c4eef4c71ace90d822a990e87"
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+@dataclass
+class PartInfo:
+    lcsc: str = ""
+    uuid: str = ""
+    name: str = ""
+    model: str = ""
+    brand: str = ""
+    package: str = ""
+    category: str = ""
+    stock: int = 0
+    price: str = ""
+    part_type: str = ""
+    datasheet: str = ""
+    url: str = ""
+    description: str = ""
+    image_url: str = ""
+    thumb_url: str = ""
+    source: str = SOURCE_LCSC
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def key(self) -> str:
+        return self.lcsc or self.uuid
+
+    @property
+    def display_name(self) -> str:
+        return self.model or self.name or self.lcsc or self.uuid
+
+
+class LcscApiError(RuntimeError):
+    pass
+
+
+class LcscApi:
+    """Thread-safe-ish wrapper around the public LCSC / EasyEDA endpoints.
+
+    Network calls are cheap to cache: EasyEDA applies per-IP rate limits, so a
+    small in-memory cache plus a minimum interval between requests avoids 403s
+    while browsing results.
+    """
+
+    def __init__(self, cache_dir: str | None = None):
+        self._api = EasyedaApi(use_cache=False)
+        self._api.headers["User-Agent"] = BROWSER_UA
+        self._lock = threading.RLock()
+        self._last_request = 0.0
+        self._min_interval = 0.35
+        self._cad_cache: dict[str, dict[str, Any]] = {}
+        self._svg_cache: dict[str, dict[str, str]] = {}
+        self._3d_cache: dict[str, str | None] = {}
+        self._objs_svg_cache: dict[str, dict[str, str]] = {}
+        self._page_image_cache: dict[str, str | None] = {}
+        self.cache_dir = cache_dir
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # Low-level helpers
+    # ------------------------------------------------------------------
+
+    def _throttle(self) -> None:
+        with self._lock:
+            delay = self._min_interval - (time.monotonic() - self._last_request)
+            if delay > 0:
+                time.sleep(delay)
+            self._last_request = time.monotonic()
+
+    @staticmethod
+    def _decode(raw: bytes) -> str:
+        if raw[:2] == b"\x1f\x8b":
+            return gzip.decompress(raw).decode("utf-8", errors="replace")
+        return raw.decode("utf-8", errors="replace")
+
+    def _request_json(
+        self, url: str, data: bytes | None = None, headers: dict[str, str] | None = None,
+        referer: str = "https://lceda.cn/editor", origin: str = "https://lceda.cn",
+        retries: int = 2,
+    ) -> dict[str, Any]:
+        hdrs = {
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Encoding": "gzip, deflate",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "User-Agent": BROWSER_UA,
+            "Referer": referer,
+            "Origin": origin,
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        if data is not None:
+            hdrs["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+        if headers:
+            hdrs.update(headers)
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
+            self._throttle()
+            try:
+                req = urllib.request.Request(url, data=data, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return json.loads(self._decode(resp.read()))
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+                last_err = exc
+                if attempt < retries:
+                    time.sleep(0.8 * (attempt + 1))
+        raise LcscApiError(f"请求失败 ({url.split('/')[2]}): {last_err}")
+
+    def _disk_get(self, name: str) -> str | None:
+        if not self.cache_dir:
+            return None
+        path = os.path.join(self.cache_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    def _disk_put(self, name: str, text: str) -> None:
+        if not self.cache_dir:
+            return
+        try:
+            path = os.path.join(self.cache_dir, name)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Search
+    # ------------------------------------------------------------------
+
+    def _search_lcsc_raw(
+        self, keyword: str, page: int, page_size: int
+    ) -> dict[str, Any]:
+        """Query the JLCPCB SMT catalog directly so we also get product photos.
+
+        Uses the same public endpoint as easyeda2kicad, but preserves the
+        ``image_url`` fields that easyeda2kicad drops from its normalised result.
+        """
+        payload = json.dumps({
+            "keyword": keyword,
+            "currentPage": page,
+            "pageSize": page_size,
+        }).encode("utf-8")
+        hdrs = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://jlcpcb.com",
+            "Referer": "https://jlcpcb.com/parts",
+        }
+        raw = self._request_json(
+            JLCPCB_SEARCH_API, data=payload, headers=hdrs,
+            referer="https://jlcpcb.com/parts", origin="https://jlcpcb.com", retries=1,
+        )
+        page_info = (raw.get("data") or {}).get("componentPageInfo") or {}
+        results: list[dict[str, Any]] = []
+        for item in page_info.get("list") or []:
+            prices = item.get("componentPrices") or []
+            # Signed OSS URLs expire quickly.  The big image (900x900) is for
+            # the detail preview; the small one (96x96) is for list thumbnails.
+            big = (
+                item.get("productBigImageAccessIdUrl")
+                or item.get("componentImageUrl")
+                or ""
+            )
+            small = item.get("minImageAccessIdUrl") or ""
+            if not big or not small:
+                for entry in item.get("imageList") or []:
+                    if isinstance(entry, dict):
+                        big = big or entry.get("productBigImage") or ""
+                        small = small or entry.get("productImage") or ""
+            image = big or small
+            results.append({
+                "lcsc": item.get("componentCode", ""),
+                "name": item.get("componentName", ""),
+                "model": item.get("componentModelEn", ""),
+                "brand": item.get("componentBrandEn", ""),
+                "package": item.get("componentSpecificationEn", ""),
+                "category": item.get("componentTypeEn", ""),
+                "stock": item.get("stockCount", 0),
+                "type": "Basic"
+                if item.get("componentLibraryType") == "base" else "Extended",
+                "price": prices[0].get("productPrice") if prices else None,
+                "description": item.get("describe", ""),
+                "url": item.get("lcscGoodsUrl", ""),
+                "datasheet": item.get("dataManualUrl", ""),
+                "attributes": [
+                    {"name": a.get("attribute_name_en", ""),
+                     "value": a["attribute_value_name"]}
+                    for a in (item.get("attributes") or [])
+                    if a.get("attribute_value_name")
+                    and a["attribute_value_name"] != "-"
+                ],
+                "image_url": str(image or ""),
+                "thumb_url": str(small or image or ""),
+            })
+        return {"total": int(page_info.get("total") or 0), "results": results}
+
+    def search_lcsc(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[PartInfo], int]:
+        """Search 立创商城 (JLCPCB SMT catalog).  Returns (parts, total)."""
+        kw = keyword.strip()
+        if not kw:
+            return [], 0
+        try:
+            raw = self._search_lcsc_raw(kw, page, page_size)
+        except Exception:
+            self._throttle()
+            raw = self._api.search_jlcpcb_components(kw, page=page, page_size=page_size)
+        parts: list[PartInfo] = []
+        for item in raw.get("results") or []:
+            lcsc = str(item.get("lcsc") or "").strip()
+            if not lcsc:
+                continue
+            price = item.get("price")
+            parts.append(PartInfo(
+                lcsc=lcsc,
+                name=str(item.get("name") or ""),
+                model=str(item.get("model") or ""),
+                brand=str(item.get("brand") or ""),
+                package=str(item.get("package") or ""),
+                category=str(item.get("category") or ""),
+                stock=int(item.get("stock") or 0),
+                price=("¥" + str(price)) if price is not None else "",
+                part_type=str(item.get("type") or ""),
+                datasheet=str(item.get("datasheet") or ""),
+                url=str(item.get("url") or ""),
+                description=str(item.get("description") or ""),
+                image_url=str(item.get("image_url") or ""),
+                thumb_url=str(item.get("thumb_url") or item.get("image_url") or ""),
+                source=SOURCE_LCSC,
+                extra={"attributes": item.get("attributes") or []},
+            ))
+        return parts, int(raw.get("total") or 0)
+
+    @staticmethod
+    def _image_key(part: PartInfo) -> str:
+        return "".join(c for c in part.key if c.isalnum() or c in "-_")
+
+    @staticmethod
+    def _valid_image_bytes(data: bytes) -> bool:
+        return data[:2] == b"\xff\xd8" or data[:8] == b"\x89PNG\r\n\x1a\n"
+
+    def _image_cache_paths(self, part: PartInfo) -> list[str]:
+        """Every disk-cache location for a part's product photo.
+
+        The list thumbnail and the detail preview display the SAME source image,
+        so they must share one cache file.  Legacy ``_big``/``_thumb`` files are
+        still read for backwards compatibility, but new writes always go to the
+        single shared path returned by ``_image_cache_path``.
+        """
+        safe_key = self._image_key(part)
+        if not safe_key or not self.cache_dir:
+            return []
+        images_dir = os.path.join(self.cache_dir, "images")
+        return [
+            os.path.join(images_dir, safe_key + ".jpg"),
+            os.path.join(images_dir, safe_key + "_big.jpg"),
+            os.path.join(images_dir, safe_key + "_thumb.jpg"),
+        ]
+
+    def _image_cache_path(self, part: PartInfo, thumbnail: bool = False) -> str | None:
+        """Single write path for a part's product photo (size-independent)."""
+        paths = self._image_cache_paths(part)
+        return paths[0] if paths else None
+
+    def get_cached_image_bytes(self, part: PartInfo, thumbnail: bool = False) -> bytes | None:
+        """Read a cached product photo without touching the network.
+
+        The shared cache is checked first, then the legacy per-size files.
+        Because the preview and the list thumbnail read from the same files,
+        any photo visible in the preview is guaranteed to be available for the
+        list as well.
+        """
+        for path in self._image_cache_paths(part):
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                if self._valid_image_bytes(data):
+                    return data
+            except OSError:
+                continue
+        return None
+
+    def _product_page_image_url(self, code: str) -> str | None:
+        """Recover a product photo URL from the LCSC product page HTML.
+
+        The search API omits image URLs for many parts.  The product page,
+        however, embeds a permanent (unsigned) CDN link of the form
+        ``.../images/lcsc/900x900/<date>_<brand>-<model>_<CODE>_front.jpg``.
+        We match on the exact C code so "related products" photos are ignored.
+        The result is cached in memory (and as None for parts with no photo).
+        """
+        if not code:
+            return None
+        if code in self._page_image_cache:
+            return self._page_image_cache[code]
+        url: str | None = None
+        try:
+            page_url = f"https://www.lcsc.com/product-detail/{code}.html"
+            req = urllib.request.Request(page_url, headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml",
+            })
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw = resp.read()
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            html = raw.decode("utf-8", "replace")
+            m = re.search(
+                r"https://assets\.lcsc\.com/images/lcsc/(?:96x96|900x900)/"
+                r"[^\"\'<>\s]*?_" + re.escape(code) + r"_front\.jpg",
+                html,
+            )
+            if m:
+                url = m.group(0)
+        except Exception:
+            url = None
+        self._page_image_cache[code] = url
+        return url
+
+    def get_part_image_bytes(self, part: PartInfo, thumbnail: bool = False) -> bytes | None:
+        """Download (and disk-cache) a 立创商城 product photo.
+
+        The list thumbnail and the detail preview show the SAME source image,
+        so they share one URL priority and one cache file; ``thumbnail`` is kept
+        only for API compatibility.  Every candidate URL is tried in turn, with
+        a permanent product-page link as the last resort.  This guarantees an
+        expired signed OSS thumbnail URL can never leave the list blank while
+        the photo preview still works.
+        """
+        # Instant path: reuse the very same cache the photo preview reads.
+        cached = self.get_cached_image_bytes(part)
+        if cached:
+            return cached
+
+        urls: list[str] = []
+        for url in (part.image_url, part.thumb_url):
+            if url and url not in urls:
+                urls.append(url)
+
+        path = self._image_cache_path(part)
+
+        def try_url(url: str) -> bytes | None:
+            try:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": BROWSER_UA,
+                    "Referer": "https://jlcpcb.com/",
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                })
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = resp.read()
+                if not self._valid_image_bytes(data):
+                    return None
+                if path and self.cache_dir:
+                    try:
+                        os.makedirs(os.path.dirname(path), exist_ok=True)
+                        with open(path, "wb") as fh:
+                            fh.write(data)
+                    except OSError:
+                        pass
+                return data
+            except Exception:
+                return None
+
+        for url in urls:
+            data = try_url(url)
+            if data:
+                return data
+
+        # Last resort: the product page embeds a permanent CDN link.  Fetch it
+        # only after every signed URL failed, so a working image never costs an
+        # extra (large, rate-limited) HTML request.
+        if part.lcsc:
+            page_url = self._product_page_image_url(part.lcsc)
+            if page_url and page_url not in urls:
+                data = try_url(page_url)
+                if data:
+                    return data
+        return None
+
+    def search_easyeda(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[PartInfo], int]:
+        """Search 立创 EDA 器件库 (system library).  Returns (parts, total)."""
+        kw = keyword.strip()
+        if not kw:
+            return [], 0
+        form = urllib.parse.urlencode({
+            "type": 3,
+            "doctype[]": 2,
+            "uid": SEARCH_UID,
+            "returnListStyle": "classifyarr",
+            "wd": kw,
+            "version": "6.4.7",
+        }).encode("utf-8")
+        last_err: Exception | None = None
+        for url in EASYEDA_SEARCH_URLS:
+            host = url.split("/")[2]
+            try:
+                data = self._request_json(url, data=form, origin=f"https://{host}", referer=f"https://{host}/editor")
+            except LcscApiError as exc:
+                last_err = exc
+                continue
+            if not data.get("success"):
+                last_err = LcscApiError(str(data.get("code") or data.get("message")))
+                continue
+            lists = ((data.get("result") or {}).get("lists") or {})
+            parts: list[PartInfo] = []
+            seen: set[str] = set()
+            for group in ("lcsc", "easyeda"):
+                for item in lists.get(group) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    uuid = str(item.get("uuid") or "")
+                    head = ((item.get("dataStr") or {}).get("head") or {})
+                    cpara = head.get("c_para") or {}
+                    if not isinstance(cpara, dict):
+                        cpara = {}
+                    lcsc = str(cpara.get("Supplier Part") or "").strip()
+                    if not lcsc and isinstance(item.get("lcsc"), dict):
+                        lcsc = str(item["lcsc"].get("number") or "").strip()
+                    key = lcsc or uuid
+                    if not key or key in seen:
+                        continue
+                    seen.add(key)
+                    parts.append(PartInfo(
+                        lcsc=lcsc,
+                        uuid=uuid,
+                        name=str(item.get("title") or cpara.get("name") or ""),
+                        model=str(cpara.get("Manufacturer Part") or item.get("title") or ""),
+                        brand=str(cpara.get("Manufacturer") or ""),
+                        package=str(cpara.get("package") or ""),
+                        category=str(cpara.get("Contributor") or group),
+                        part_type=str(cpara.get("JLCPCB Part Class") or group),
+                        url=(f"https://lceda.cn/editor?uuid={uuid}" if not lcsc
+                             else f"https://www.lcsc.com/product-detail/{lcsc}.html"),
+                        source=SOURCE_EASYEDA,
+                    ))
+            # Simple client-side pagination over the flat list returned by EasyEDA
+            start = (page - 1) * page_size
+            return parts[start:start + page_size], len(parts)
+        raise LcscApiError(f"立创 EDA 库搜索失败: {last_err}")
+
+    # ------------------------------------------------------------------
+    # CAD data / previews
+    # ------------------------------------------------------------------
+
+    def get_cad_data(self, part: PartInfo, retry_on_403: bool = True) -> dict[str, Any]:
+        """Fetch EasyEDA CAD data (symbol + footprint + 3D model reference)."""
+        key = part.key
+        if key in self._cad_cache:
+            return self._cad_cache[key]
+        cached = self._disk_get(f"cad_{key}.json")
+        if cached:
+            try:
+                data = json.loads(cached)
+                if isinstance(data, dict) and data.get("dataStr"):
+                    self._cad_cache[key] = data
+                    return data
+            except ValueError:
+                pass
+
+        data: dict[str, Any] = {}
+        err: Exception | None = None
+        if part.lcsc:
+            try:
+                self._throttle()
+                data = self._api.get_cad_data_of_component(part.lcsc) or {}
+            except Exception as exc:  # HTTPError 403 on rate limit
+                err = exc
+        if not data and part.uuid:
+            try:
+                raw = self._request_json(
+                    EASYEDA_COMPONENT_URL.format(uuid=part.uuid),
+                    referer="https://easyeda.com/editor",
+                    origin="https://easyeda.com",
+                    retries=1,
+                )
+                data = raw.get("result") or {}
+            except Exception as exc:
+                err = exc
+        if not data or not data.get("dataStr"):
+            # Retry once after a short pause when rate-limited
+            if retry_on_403 and err:
+                time.sleep(1.5)
+                return self.get_cad_data(part, retry_on_403=False)
+            raise LcscApiError(f"无法获取 {key} 的立创 EDA 元件数据: {err or '空响应'}")
+
+        self._cad_cache[key] = data
+        self._disk_put(f"cad_{key}.json", json.dumps(data, ensure_ascii=False))
+        return data
+
+    def get_preview_svgs(self, part: PartInfo) -> dict[str, str]:
+        """Return ``{"symbol": svg, "footprint": svg}`` for preview."""
+        key = part.key
+        if key in self._svg_cache:
+            return self._svg_cache[key]
+
+        result: dict[str, str] = {"symbol": "", "footprint": ""}
+        if part.lcsc:
+            for url in SVG_URLS:
+                try:
+                    raw = self._request_json(
+                        url.format(lcsc_id=part.lcsc),
+                        referer="https://lceda.cn/",
+                        origin="https://lceda.cn",
+                        retries=0,
+                    )
+                    entries = raw.get("result") or []
+                    if isinstance(entries, list) and entries:
+                        symbol_units = [
+                            e.get("svg", "") for e in entries[:-1] if isinstance(e, dict) and e.get("svg")
+                        ]
+                        # Show all symbol units (multi-unit parts have a separate power unit)
+                        result["symbol"] = "".join(symbol_units)
+                        result["footprint"] = entries[-1].get("svg", "") if isinstance(entries[-1], dict) else ""
+                        if result["symbol"] or result["footprint"]:
+                            break
+                except Exception:
+                    continue
+        if not result["symbol"] or not result["footprint"]:
+            # Local renderer fallback based on CAD data (works for community UUID parts too)
+            try:
+                cad = self.get_cad_data(part)
+                if not result["symbol"]:
+                    result["symbol"] = render_symbol_svg(cad) or ""
+                if not result["footprint"]:
+                    result["footprint"] = render_footprint_svg(cad) or ""
+            except Exception:
+                pass
+        self._svg_cache[key] = result
+        self._disk_put(f"svg_{key}.json", json.dumps(result, ensure_ascii=False))
+        return result
+
+    def get_3d_model_obj(self, part: PartInfo) -> str | None:
+        """Return raw EasyEDA 3D OBJ text (with per-triangle material colours)."""
+        key = part.key
+        if key in self._3d_cache:
+            return self._3d_cache[key]
+        cached = self._disk_get(f"3d_{key}.obj")
+        if cached:
+            self._3d_cache[key] = cached
+            return cached
+        try:
+            cad = self.get_cad_data(part)
+            model = Easyeda3dModelImporter(
+                easyeda_cp_cad_data=cad, download_raw_3d_model=False, api=self._api
+            ).output
+            uuid = getattr(model, "uuid", "") or ""
+            if uuid:
+                self._throttle()
+                obj = self._api.get_raw_3d_model_obj(uuid)
+                if obj:
+                    self._3d_cache[key] = obj
+                    self._disk_put(f"3d_{key}.obj", obj)
+                    return obj
+        except Exception:
+            pass
+        self._3d_cache[key] = None
+        return None

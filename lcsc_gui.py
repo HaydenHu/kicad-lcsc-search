@@ -1,0 +1,1174 @@
+"""wxPython GUI for the KiCad 11 LCSC / EasyEDA component search plugin."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import traceback
+from dataclasses import dataclass, field
+from typing import Any
+
+import wx
+
+try:
+    import wx.html2 as _html2
+
+    HAVE_WEBVIEW = True
+except Exception:
+    _html2 = None
+    HAVE_WEBVIEW = False
+
+from lcsc_api import (
+    SOURCE_EASYEDA,
+    SOURCE_LCSC,
+    LcscApi,
+    LcscApiError,
+    PartInfo,
+)
+from lcsc_converter import ConvertResult, LcscConverter
+from lcsc_ipc import (
+    CTX_FOOTPRINT,
+    CTX_PCB,
+    CTX_SCHEMATIC,
+    CTX_SYMBOL,
+    KiCad11Session,
+)
+from photo_preview import ProductPhotoPanel
+from preview3d import Preview3DPanel
+from svg_preview import FallbackSvgPanel
+
+PLUGIN_IDENTIFIER = "com.lcsc.kicad.search"
+DEFAULT_LIB_NICKNAME = "LCSC_KICAD"
+
+COLUMNS = [
+    ("实物图", 58),
+    ("C 编号", 100),
+    ("型号", 190),
+    ("品牌", 110),
+    ("封装", 150),
+    ("库存", 70),
+    ("价格", 70),
+    ("类别", 90),
+]
+
+THUMB_SIZE = 56
+STOCK_COL = next((i for i, (n, _) in enumerate(COLUMNS) if n == "库存"), 5)
+PRICE_COL = next((i for i, (n, _) in enumerate(COLUMNS) if n == "价格"), 6)
+SORTABLE_COLS = (STOCK_COL, PRICE_COL)
+INTERACTIVE_HINT = "已吸附到鼠标指针：在 KiCad 中移动并单击放下（R 旋转，Esc 取消）"
+
+# --- 界面配色（浅色主题 + 蓝色强调色）---
+UI_BG = wx.Colour(244, 247, 251)
+UI_CARD = wx.Colour(255, 255, 255)
+UI_ACCENT = wx.Colour(33, 96, 178)
+UI_ACCENT_DARK = wx.Colour(24, 72, 138)
+UI_HEADER = wx.Colour(28, 52, 90)
+UI_TEXT = wx.Colour(38, 50, 66)
+UI_MUTED = wx.Colour(110, 124, 142)
+UI_BORDER = wx.Colour(209, 218, 230)
+UI_OK = wx.Colour(31, 132, 92)
+
+SVG_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body {{ margin:0; padding:0; width:100%; height:100%; overflow:hidden;
+  background:{bg}; }}
+#view {{ width:100%; height:100%; cursor:grab; display:flex; flex-direction:column;
+  align-items:center; justify-content:center; transform-origin:center center; }}
+#view svg {{ width:96%; height:92%; max-width:96%; max-height:92%; margin:3px 0; }}
+</style></head><body><div id="view">{svg}</div>
+<script>
+var s=1, ox=0, oy=0, drag=false, sx=0, sy=0, el=document.getElementById('view');
+function apply(){{ el.style.transform='translate('+ox+'px,'+oy+'px) scale('+s+')'; }}
+el.addEventListener('wheel',function(e){{ e.preventDefault();
+  s=Math.max(0.15,Math.min(12,s*(e.deltaY<0?1.15:1/1.15))); apply(); }},{{passive:false}});
+el.addEventListener('mousedown',function(e){{ drag=true; sx=e.clientX-ox; sy=e.clientY-oy;
+  el.style.cursor='grabbing'; }});
+window.addEventListener('mousemove',function(e){{ if(drag){{ ox=e.clientX-sx; oy=e.clientY-sy; apply(); }} }});
+window.addEventListener('mouseup',function(){{ drag=false; el.style.cursor='grab'; }});
+</script></body></html>"""
+
+
+@dataclass
+class PreparedPart:
+    """Library entries ready for instant IPC placement."""
+
+    symbol_lib_id: str = ""
+    footprint_lib_id: str = ""
+    cad_data: dict[str, Any] | None = None
+    messages: list[str] = field(default_factory=list)
+
+
+class SquareGridPanel(wx.Panel):
+    """2x2 grid whose four cells are always equal-sized squares."""
+
+    GAP = 8
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.SetBackgroundColour(UI_BG)
+        self._cells: list[wx.Panel] = []
+        self.Bind(wx.EVT_SIZE, self._on_size)
+
+    def add_cell(self, title: str, factory) -> wx.Window:
+        cell_panel = wx.Panel(self)
+        cell_panel.SetBackgroundColour(UI_BG)
+        sbs = wx.StaticBoxSizer(wx.VERTICAL, cell_panel, title)
+        sb = sbs.GetStaticBox()
+        sb.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        sb.SetForegroundColour(UI_ACCENT_DARK)
+        view = factory(sb)
+        try:
+            view.SetBackgroundColour(UI_CARD)
+        except Exception:
+            pass
+        sbs.Add(view, 1, wx.EXPAND | wx.ALL, 3)
+        cell_panel.SetSizer(sbs)
+        self._cells.append(cell_panel)
+        if len(self._cells) == 4:
+            self._layout_cells()
+        return view
+
+    def _on_size(self, event):
+        self._layout_cells()
+        event.Skip()
+
+    def _layout_cells(self):
+        if len(self._cells) < 4:
+            return
+        w, h = self.GetClientSize()
+        if w < 40 or h < 40:
+            return
+        cell = min((w - self.GAP) // 2, (h - self.GAP) // 2)
+        cell = max(cell, 60)
+        ox = (w - cell * 2 - self.GAP) // 2
+        oy = (h - cell * 2 - self.GAP) // 2
+        for i, cell_panel in enumerate(self._cells):
+            row, col = divmod(i, 2)
+            cell_panel.SetSize(ox + col * (cell + self.GAP), oy + row * (cell + self.GAP), cell, cell)
+            cell_panel.Layout()
+
+
+class LcscSearchFrame(wx.Frame):
+    def __init__(self, session: KiCad11Session, settings: dict[str, Any]):
+        self.session = session
+        self.settings = settings
+        self.parts: list[PartInfo] = []
+        self.selected: PartInfo | None = None
+        self.svgs: dict[str, str] = {}
+        self._busy = False
+        self._placing = False
+        self._page = 1
+        self._total = 0
+        self._search_token = 0
+        self._preview_token = 0
+        self._cad_cache: dict[str, dict[str, Any]] = {}
+        self._prepared: dict[str, PreparedPart] = {}
+        self._prepare_cond = threading.Condition()
+        self._prepare_running: set[str] = set()
+        # 价格列排序状态（None 表示未排序）
+        self._sort_col: int | None = None
+        self._sort_asc = True
+        # 重建/排序列表期间抑制选择事件，避免预览被反复重载
+        self._suppress_select = False
+
+        base = session.plugin_settings_path or os.path.join(
+            os.path.expanduser("~"), "Documents", "KiCad", "11.0", PLUGIN_IDENTIFIER
+        )
+        self.settings_path = os.path.join(base, "settings.json")
+        self.cache_dir = os.path.join(base, "cache")
+        os.makedirs(base, exist_ok=True)
+        settings.setdefault("lib_root", os.path.join(base, "lcsc_kicad"))
+        settings.setdefault("lib_nickname", DEFAULT_LIB_NICKNAME)
+        settings.setdefault("symbol_position", [100.0, 100.0])
+        settings.setdefault("source", SOURCE_LCSC)
+        self.api = LcscApi(self.cache_dir)
+        try:
+            self.kicad_cli = session.kicad.get_kicad_binary_path("kicad-cli")
+        except Exception:
+            self.kicad_cli = ""
+
+        super().__init__(None, title="立创 / 立创EDA 元件搜索 — KiCad 11 IPC", size=(1420, 755))
+        self.SetMinSize((1120, 655))
+        self.SetBackgroundColour(UI_BG)
+        self._set_window_icon()
+        self._build_ui()
+        self._update_context()
+        self.Centre()
+
+    def _set_window_icon(self):
+        """Set the frame icon for the title bar and Windows taskbar."""
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            bundle = wx.IconBundle()
+            primary = None
+            for name in ("icon_light_48.png", "icon_light_24.png", "icon_dark_48.png", "icon_dark_24.png"):
+                path = os.path.join(here, name)
+                if not os.path.isfile(path):
+                    continue
+                icon = wx.Icon(path, wx.BITMAP_TYPE_PNG)
+                if not icon.IsOk():
+                    continue
+                bundle.AddIcon(icon)
+                if primary is None:
+                    primary = icon
+            if primary is not None:
+                self.SetIcons(bundle)  # Windows 任务栏 + 标题栏
+                self.SetIcon(primary)  # 兼容旧版 wx
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self):
+        panel = wx.Panel(self)
+        panel.SetBackgroundColour(UI_BG)
+        root = wx.BoxSizer(wx.VERTICAL)
+
+        # --- 顶部标题栏
+        header = wx.Panel(panel)
+        header.SetBackgroundColour(UI_HEADER)
+        hs = wx.BoxSizer(wx.HORIZONTAL)
+        title = wx.StaticText(header, label="立创元件搜索")
+        title.SetFont(wx.Font(16, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        title.SetForegroundColour(wx.Colour(255, 255, 255))
+        sub = wx.StaticText(header, label="  基于 KiCad 11 IPC API · 搜索 / 预览 / 放置 / 保存库")
+        sub.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        sub.SetForegroundColour(wx.Colour(186, 205, 232))
+        badge = wx.StaticText(header, label="  KiCad 11  ")
+        badge.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        badge.SetForegroundColour(wx.Colour(255, 255, 255))
+        badge.SetBackgroundColour(UI_ACCENT)
+        hs.Add(title, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 8)
+        hs.Add(sub, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 8)
+        hs.Add(badge, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 8)
+        header.SetSizer(hs)
+        root.Add(header, 0, wx.EXPAND)
+        root.AddSpacer(6)
+
+        # --- 搜索行
+        top = wx.BoxSizer(wx.HORIZONTAL)
+        self.source_choice = wx.Choice(panel, choices=["立创商城 (LCSC)", "立创EDA 器件库"])
+        self.source_choice.SetSelection(
+            0 if self.settings.get("source", SOURCE_LCSC) == SOURCE_LCSC else 1
+        )
+        self.keyword = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.keyword.SetHint("输入 C 编号 / 型号 / 关键字，例如 C25804、STM32F103C8T6、10k 0603")
+        self.keyword.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        self.search_btn = wx.Button(panel, label="搜索", size=(92, -1))
+        self.search_btn.SetBackgroundColour(UI_ACCENT)
+        self.search_btn.SetForegroundColour(wx.Colour(255, 255, 255))
+        self.search_btn.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        self.prev_btn = wx.Button(panel, label="上一页", size=(72, -1))
+        self.next_btn = wx.Button(panel, label="下一页", size=(72, -1))
+        self.page_label = wx.StaticText(panel, label="第 1 页")
+        self.page_label.SetForegroundColour(UI_MUTED)
+        self.settings_btn = wx.Button(panel, label="库设置", size=(72, -1))
+
+        for ctrl in (self.source_choice, self.prev_btn, self.next_btn, self.settings_btn):
+            ctrl.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        top.Add(self.source_choice, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        top.Add(self.keyword, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        top.Add(self.search_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        top.Add(self.prev_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        top.Add(self.next_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        top.Add(self.page_label, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        top.Add(self.settings_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        root.Add(top, 0, wx.EXPAND)
+
+        body = wx.BoxSizer(wx.HORIZONTAL)
+
+        # --- 左栏：结果、信息、操作、状态
+        left = wx.BoxSizer(wx.VERTICAL)
+        self.image_list = wx.ImageList(THUMB_SIZE, THUMB_SIZE)
+        self._thumb_indices: dict[str, int] = {}
+        placeholder = self._make_placeholder_bitmap()
+        self._thumb_placeholder_idx = self.image_list.Add(placeholder)  # index 0
+
+        results_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "  搜索结果")
+        sb = results_box.GetStaticBox()
+        sb.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        sb.SetForegroundColour(UI_ACCENT_DARK)
+        # 去掉 LC_SINGLE_SEL，并启用扩展选择（Ctrl/Shift 多选）
+        list_style = wx.LC_REPORT | wx.BORDER_SUNKEN | getattr(wx, "LC_EXTENDED", 0)
+        self.list = wx.ListCtrl(sb, style=list_style)
+        self.list.SetBackgroundColour(UI_CARD)
+        self.list.SetImageList(self.image_list, wx.IMAGE_LIST_SMALL)
+        for i, (name, width) in enumerate(COLUMNS):
+            self.list.InsertColumn(i, name, width=width)
+        # 列标题默认引用 image index 0（占位相机图），需显式设为无图，
+        # 否则每个列标题前都会出现相机图标并挤掉文字。
+        for i in range(len(COLUMNS)):
+            self._set_column_title(i, COLUMNS[i][0])
+        self.list.SetMinSize((-1, 200))
+        results_box.Add(self.list, 1, wx.EXPAND | wx.ALL, 4)
+        left.Add(results_box, 1, wx.EXPAND | wx.ALL, 4)
+
+        info_label = wx.StaticText(panel, label="元件信息")
+        info_label.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        info_label.SetForegroundColour(UI_ACCENT_DARK)
+        left.Add(info_label, 0, wx.LEFT | wx.TOP, 6)
+        self.info = wx.TextCtrl(
+            panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_NO_VSCROLL, size=(-1, 78)
+        )
+        self.info.SetBackgroundColour(UI_CARD)
+        self.info.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        left.Add(self.info, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+
+        BTN_H = 40
+        primary = wx.BoxSizer(wx.HORIZONTAL)
+        self.place_sch_btn = wx.Button(panel, label="放置到原理图", size=(-1, BTN_H))
+        self.place_pcb_btn = wx.Button(panel, label="放置到 PCB", size=(-1, BTN_H))
+        for btn in (self.place_sch_btn, self.place_pcb_btn):
+            btn.SetBackgroundColour(UI_ACCENT)
+            btn.SetForegroundColour(wx.Colour(255, 255, 255))
+            btn.SetFont(wx.Font(11, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+            primary.Add(btn, 1, wx.ALL, 3)
+
+        secondary = wx.BoxSizer(wx.HORIZONTAL)
+        self.save_sym_btn = wx.Button(panel, label="保存符号库", size=(-1, BTN_H))
+        self.save_fp_btn = wx.Button(panel, label="保存封装库", size=(-1, BTN_H))
+        self.save_all_btn = wx.Button(panel, label="保存符号+封装+3D", size=(-1, BTN_H))
+        self.open_url_btn = wx.Button(panel, label="打开立创页面", size=(-1, BTN_H))
+        for btn in (self.save_sym_btn, self.save_fp_btn, self.save_all_btn, self.open_url_btn):
+            btn.SetBackgroundColour(UI_CARD)
+            btn.SetForegroundColour(UI_TEXT)
+            btn.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+            secondary.Add(btn, 1, wx.ALL, 3)
+
+        status_panel = wx.Panel(panel)
+        status_panel.SetBackgroundColour(wx.Colour(229, 238, 250))
+        self.status = wx.StaticText(
+            status_panel,
+            label="就绪。选中元件后自动预览并预生成库；点击放置即吸附到鼠标指针。",
+        )
+        self.status.SetForegroundColour(UI_ACCENT_DARK)
+        status_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        status_sizer.Add(self.status, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        status_panel.SetSizer(status_sizer)
+        left.Add(status_panel, 0, wx.EXPAND | wx.ALL, 4)
+        body.Add(left, 5, wx.EXPAND | wx.LEFT | wx.TOP | wx.BOTTOM, 6)
+
+        # --- 右栏：操作按钮在上 + 2×2 等大正方形田字预览在下
+        right = wx.BoxSizer(wx.VERTICAL)
+        right.Add(primary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
+        right.Add(secondary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
+
+        grid = SquareGridPanel(panel)
+        cells = (
+            ("实物照片", lambda sb: ProductPhotoPanel(sb), "photo_view"),
+            ("3D 预览", lambda sb: Preview3DPanel(sb), "model3d_view"),
+            ("符号预览", lambda sb: self._make_svg_view(sb), "sym_view"),
+            ("封装预览", lambda sb: self._make_svg_view(sb), "fp_view"),
+        )
+        for title, factory, attr in cells:
+            setattr(self, attr, grid.add_cell(title, factory))
+        right.Add(grid, 1, wx.EXPAND | wx.ALL, 4)
+        body.Add(right, 6, wx.EXPAND | wx.RIGHT | wx.TOP | wx.BOTTOM, 6)
+
+        root.Add(body, 1, wx.EXPAND)
+        panel.SetSizer(root)
+        self._set_status_font()
+        self._bind_events()
+
+    @staticmethod
+    def _make_placeholder_bitmap() -> wx.Bitmap:
+        bmp = wx.Bitmap(THUMB_SIZE, THUMB_SIZE)
+        dc = wx.MemoryDC(bmp)
+        dc.SetBackground(wx.Brush(wx.Colour(234, 239, 246)))
+        dc.Clear()
+        dc.SetPen(wx.Pen(UI_BORDER, 1))
+        dc.SetBrush(wx.Brush(wx.Colour(246, 249, 253)))
+        dc.DrawRoundedRectangle(2, 2, THUMB_SIZE - 4, THUMB_SIZE - 4, 5)
+        # 简易相机图标
+        dc.SetPen(wx.Pen(UI_MUTED, 1))
+        dc.SetBrush(wx.TRANSPARENT_BRUSH)
+        dc.DrawRoundedRectangle(11, 17, THUMB_SIZE - 22, 20, 3)
+        dc.DrawCircle(THUMB_SIZE // 2, 27, 5)
+        dc.DrawLine(17, 17, 21, 13)
+        dc.SelectObject(wx.NullBitmap)
+        return bmp
+
+    def _make_svg_view(self, parent):
+        if HAVE_WEBVIEW:
+            view = _html2.WebView.New(parent)
+            view.SetPage(SVG_HTML.format(bg="#ffffff", svg=""), "")
+            return view
+        return FallbackSvgPanel(parent)
+
+    def _set_status_font(self):
+        self.status.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+
+    def _bind_events(self):
+        self.search_btn.Bind(wx.EVT_BUTTON, self._on_search)
+        self.keyword.Bind(wx.EVT_TEXT_ENTER, self._on_search)
+        self.prev_btn.Bind(wx.EVT_BUTTON, lambda e: self._goto_page(self._page - 1))
+        self.next_btn.Bind(wx.EVT_BUTTON, lambda e: self._goto_page(self._page + 1))
+        self.settings_btn.Bind(wx.EVT_BUTTON, self._on_settings)
+        self.list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select)
+        self.list.Bind(wx.EVT_LIST_ITEM_FOCUSED, self._on_focus)
+        self.list.Bind(wx.EVT_LIST_ITEM_DESELECTED, self._on_deselect)
+        self.list.Bind(wx.EVT_LIST_COL_CLICK, self._on_col_click)
+        self.place_sch_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_place(CTX_SCHEMATIC))
+        self.place_pcb_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_place(CTX_PCB))
+        self.save_sym_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_save("symbol"))
+        self.save_fp_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_save("footprint"))
+        self.save_all_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_save("all"))
+        self.open_url_btn.Bind(wx.EVT_BUTTON, self._on_open_url)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _price_value(text: str) -> float:
+        """把价格字符串（如 ``¥1.029`` / ``¥0.5~¥0.8``）解析为数值。"""
+        if not text:
+            return float("inf")
+        nums = re.findall(r"\d+(?:\.\d+)?", str(text).replace(",", ""))
+        return float(nums[0]) if nums else float("inf")
+
+    @staticmethod
+    def _sort_value(col: int, part: PartInfo) -> float:
+        """返回某可排序列对应的排序数值。"""
+        if col == PRICE_COL:
+            return LcscSearchFrame._price_value(part.price)
+        if col == STOCK_COL:
+            return float(part.stock or 0)
+        return 0.0
+
+    def _selected_parts(self) -> list[PartInfo]:
+        """按列表顺序返回当前多选中的所有元件。"""
+        parts: list[PartInfo] = []
+        idx = self.list.GetFirstSelected()
+        while idx != -1:
+            if 0 <= idx < len(self.parts):
+                parts.append(self.parts[idx])
+            idx = self.list.GetNextSelected(idx)
+        return parts
+
+    def _refresh_list(self) -> None:
+        """根据 self.parts 的当前顺序重建列表行（保留已下载的缩略图）。"""
+        self._suppress_select = True
+        try:
+            self.list.DeleteAllItems()
+            for p in self.parts:
+                idx = self.list.InsertItem(self.list.GetItemCount(), "")
+                img = self._thumb_indices.get(p.key, self._thumb_placeholder_idx)
+                self.list.SetItemImage(idx, img)
+                self.list.SetItem(idx, 1, p.lcsc or p.uuid)
+                self.list.SetItem(idx, 2, p.display_name)
+                self.list.SetItem(idx, 3, p.brand)
+                self.list.SetItem(idx, 4, p.package)
+                self.list.SetItem(idx, 5, str(p.stock) if p.stock else "")
+                self.list.SetItem(idx, 6, p.price)
+                self.list.SetItem(idx, 7, p.part_type or p.category)
+        finally:
+            self._suppress_select = False
+
+    def _set_column_title(self, col: int, title: str) -> None:
+        """Set a column header text with no image, tolerating wx API differences.
+
+        wxPython 4.4 makes column headers reference image index 0 by default,
+        which shows the placeholder camera icon and squeezes the header text.
+        SetImage(-1) together with LIST_MASK_IMAGE is required to clear it.
+        """
+        try:
+            column = self.list.GetColumn(col)  # wx.ListItem
+            column.SetText(title)
+            column.SetImage(-1)
+            column.SetMask(wx.LIST_MASK_TEXT | wx.LIST_MASK_IMAGE)
+            self.list.SetColumn(col, column)
+            return
+        except Exception:
+            pass
+        try:
+            self.list.SetColumnText(col, title)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _set_sort_headers(self) -> None:
+        """清除所有列标题箭头，并在当前排序列显示升序/降序指示。"""
+        for i, (base, _) in enumerate(COLUMNS):
+            self._set_column_title(i, base)
+        if self._sort_col in SORTABLE_COLS:
+            base = COLUMNS[self._sort_col][0]
+            self._set_column_title(
+                self._sort_col, f"{base} {'▲' if self._sort_asc else '▼'}"
+            )
+
+    def _status(self, text: str) -> None:
+        if wx.IsMainThread():
+            self.status.SetLabel(text)
+            self.status.Wrap(max(400, self.status.GetSize().Width))
+            self.Layout()
+        else:
+            wx.CallAfter(self._status, text)
+
+    def _save_settings(self) -> None:
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as fh:
+                json.dump(self.settings, fh, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def _update_context(self) -> None:
+        has_selection = bool(self._selected_parts())
+        enabled = has_selection and not self._busy and not self._placing
+        self.place_sch_btn.Enable(enabled and self.session.is_open(CTX_SCHEMATIC))
+        self.place_pcb_btn.Enable(enabled and self.session.is_open(CTX_PCB))
+        self.save_sym_btn.Enable(enabled)
+        self.save_fp_btn.Enable(enabled)
+        self.save_all_btn.Enable(enabled)
+        self.open_url_btn.Enable(has_selection)
+        self.place_sch_btn.SetToolTip(
+            "通过 IPC 放置符号并吸附到鼠标，移动后在原理图单击放下（R 旋转，Esc 取消）"
+            if self.session.is_open(CTX_SCHEMATIC) else "请先在 KiCad 中打开原理图编辑器"
+        )
+        self.place_pcb_btn.SetToolTip(
+            "通过 IPC 放置封装并吸附到鼠标，移动后在 PCB 单击放下（R 旋转，Esc 取消）"
+            if self.session.is_open(CTX_PCB) else "请先在 KiCad 中打开 PCB 编辑器"
+        )
+
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        self._busy = busy
+        self.search_btn.Enable(not busy)
+        self.prev_btn.Enable(not busy and self._page > 1)
+        self.next_btn.Enable(not busy and (self._total == 0 or self._page * 20 < self._total))
+        if message:
+            self._status(message)
+        self._update_context()
+
+    def _show_svg(self, view, svg: str) -> None:
+        if not HAVE_WEBVIEW:
+            view.set_svg(svg)
+            return
+        dark = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW).GetLuminance() < 100
+        bg = "#1e1e1e" if dark else "#ffffff"
+        try:
+            view.SetPage(SVG_HTML.format(bg=bg, svg=svg or ""), "")
+        except Exception:
+            pass
+
+    def _show_info(self, part: PartInfo, message: str = "") -> None:
+        lines = [
+            f"C 编号: {part.lcsc or '-'}    来源: {'立创商城' if part.source == SOURCE_LCSC else '立创EDA 库'}",
+            f"型号: {part.display_name}    品牌: {part.brand or '-'}",
+            f"封装: {part.package or '-'}    库存: {part.stock or '-'}    价格: {part.price or '-'}",
+        ]
+        if part.datasheet:
+            lines.append(f"数据手册: {part.datasheet}")
+        if message:
+            lines.append(message)
+        self.info.SetValue("\n".join(lines))
+
+    def _converter(self) -> LcscConverter:
+        root = self.settings.get("lib_root") or os.path.join(self.settings_path, "lcsc_kicad")
+        nick = self.settings.get("lib_nickname") or DEFAULT_LIB_NICKNAME
+        return LcscConverter(self.api, root, nick, kicad_cli=self.kicad_cli)
+
+    def _ensure_saved(
+        self, part: PartInfo, symbol: bool, footprint: bool, model3d: bool
+    ) -> ConvertResult:
+        conv = self._converter()
+        res = conv.convert(
+            part,
+            symbol=symbol,
+            footprint=footprint,
+            model3d=model3d,
+            overwrite=True,
+            cad_data=self._cad_cache.get(part.key),
+        )
+        if res.symbol_name or res.footprint_name:
+            has_sym = res.symbol_name or os.path.isfile(conv.symbol_lib_path)
+            has_fp = res.footprint_name or os.path.isdir(conv.footprint_lib_path)
+            if has_sym:
+                self.session.ensure_library(
+                    conv.lib_nickname, conv.symbol_lib_path, True,
+                    "LCSC / EasyEDA 符号库",
+                )
+            if has_fp:
+                self.session.ensure_library(
+                    conv.lib_nickname, conv.footprint_lib_path, False,
+                    "LCSC / EasyEDA 封装库",
+                )
+        return res
+
+    # ------------------------------------------------------------------
+    # Background library preparation (the key to fast placement)
+    # ------------------------------------------------------------------
+
+    def _prepare_part(self, part: PartInfo) -> PreparedPart:
+        """Convert symbol+footprint+STEP model and register the libraries."""
+        conv = self._converter()
+        cad = self.api.get_cad_data(part)
+        self._cad_cache[part.key] = cad
+        res = conv.convert(
+            part,
+            symbol=True,
+            footprint=True,
+            model3d=True,
+            overwrite=True,
+            cad_data=cad,
+            skip_if_exists=True,
+        )
+        if res.symbol_name:
+            self.session.ensure_library(
+                conv.lib_nickname, conv.symbol_lib_path, True, "LCSC / EasyEDA 符号库"
+            )
+        if res.footprint_name:
+            self.session.ensure_library(
+                conv.lib_nickname, conv.footprint_lib_path, False, "LCSC / EasyEDA 封装库"
+            )
+        return PreparedPart(
+            symbol_lib_id=res.symbol_lib_id,
+            footprint_lib_id=res.footprint_lib_id,
+            cad_data=cad,
+            messages=res.messages,
+        )
+
+    def _ensure_prepared_bg(self, part: PartInfo) -> PreparedPart | None:
+        """Single-flight background preparation; safe to call from any thread."""
+        key = part.key
+        if key in self._prepared:
+            return self._prepared[key]
+        with self._prepare_cond:
+            if key in self._prepare_running:
+                while key in self._prepare_running:
+                    self._prepare_cond.wait()
+                return self._prepared.get(key)
+            self._prepare_running.add(key)
+        try:
+            prep = self._prepare_part(part)
+            self._prepared[key] = prep
+            return prep
+        except Exception:
+            return None
+        finally:
+            with self._prepare_cond:
+                self._prepare_running.discard(key)
+                self._prepare_cond.notify_all()
+
+    def _start_prewarm(self, part: PartInfo):
+        if part.key in self._prepared:
+            return
+
+        def work():
+            prep = self._ensure_prepared_bg(part)
+            if prep is not None:
+                wx.CallAfter(self._prewarm_done, part, prep)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _prewarm_done(self, part: PartInfo, prep: PreparedPart):
+        if self.selected is part and not self._busy and not self._placing:
+            self._status("库已就绪：点击「放置」后元件吸附到鼠标指针，在 KiCad 中单击放下。")
+
+    # ------------------------------------------------------------------
+    # Search & preview
+    # ------------------------------------------------------------------
+
+    def _on_search(self, _event=None):
+        kw = self.keyword.GetValue().strip()
+        if not kw:
+            wx.MessageBox("请输入搜索关键字或立创 C 编号。", "提示", wx.OK | wx.ICON_INFORMATION)
+            return
+        self._page = 1
+        self._do_search(kw)
+
+    def _goto_page(self, page: int):
+        if page < 1:
+            return
+        kw = self.keyword.GetValue().strip()
+        if kw:
+            self._page = page
+            self._do_search(kw)
+
+    def _do_search(self, kw: str):
+        source = SOURCE_LCSC if self.source_choice.GetSelection() == 0 else SOURCE_EASYEDA
+        self.settings["source"] = source
+        self._save_settings()
+        token = self._search_token = self._search_token + 1
+        self._set_busy(True, f"正在搜索 {kw} ...")
+
+        def work():
+            try:
+                if source == SOURCE_LCSC:
+                    parts, total = self.api.search_lcsc(kw, self._page, 20)
+                else:
+                    parts, total = self.api.search_easyeda(kw, self._page, 20)
+                wx.CallAfter(self._search_done, token, parts, total, None)
+            except Exception as exc:
+                wx.CallAfter(self._search_done, token, [], 0, exc)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _search_done(self, token: int, parts: list[PartInfo], total: int, err: Exception | None):
+        if token != self._search_token:
+            return
+        self._set_busy(False)
+        self.parts = parts
+        self._total = total
+        self.selected = None
+        self._sort_col = None  # 新搜索重置排序状态
+        self._sort_asc = True
+        self._refresh_list()
+        # 列标题只是装饰：任何 wx 版本差异导致的异常都不能阻断缩略图/预览加载。
+        try:
+            self._set_sort_headers()  # 清除上次排序残留的箭头
+        except Exception:
+            pass
+        try:
+            self.page_label.SetLabel(f"第 {self._page} 页 / 共 {total} 条")
+        except Exception:
+            pass
+        if err:
+            self._status(f"搜索失败: {err}")
+            self.info.SetValue(str(err))
+        elif not parts:
+            self._status("未找到匹配元件。可尝试立创 C 编号或切换搜索源。")
+            self.info.SetValue("")
+            self._clear_previews()
+        else:
+            self._status(f"找到 {total} 条结果。选中一行即可同时查看四项预览。")
+            self.list.Select(0)
+            # 核心加载：缩略图与预览必须执行，各自独立防护，互不阻断。
+            try:
+                self._load_preview(self.parts[0])
+            except Exception:
+                pass
+            try:
+                self._load_thumbnails(token, parts)
+            except Exception:
+                pass
+        try:
+            self._update_context()
+        except Exception:
+            pass
+
+    def _load_thumbnails(self, token: int, parts: list[PartInfo]) -> None:
+        """Fill the first column with the same photos used by the preview pane."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def fetch(part: PartInfo):
+            if token != self._search_token:
+                return
+            data = None
+            # Reuse the shared cache the photo preview reads: if the preview
+            # can show this part, the list can show it too.
+            try:
+                data = self.api.get_cached_image_bytes(part)
+            except Exception:
+                pass
+            if not data:
+                try:
+                    data = self.api.get_part_image_bytes(part, thumbnail=True)
+                except Exception:
+                    pass
+            if data:
+                wx.CallAfter(self._thumb_done, token, part.key, data)
+
+        # Signed image URLs expire, but a C number can recover a permanent
+        # product-page link, so include every part that has one.
+        candidates = [p for p in parts if p.image_url or p.thumb_url or p.lcsc]
+
+        def work():
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(fetch, candidates))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _thumb_done(self, token: int, key: str, data: bytes) -> None:
+        if token != self._search_token or key in self._thumb_indices:
+            return
+        try:
+            import io
+
+            img = None
+            for loader in (wx.Image, getattr(wx, "ImageFromStream", wx.Image)):
+                try:
+                    candidate = loader(io.BytesIO(data))
+                    if candidate.IsOk():
+                        img = candidate
+                        break
+                except Exception:
+                    continue
+            if img is None:
+                return
+            w, h = img.GetWidth(), img.GetHeight()
+            side = min(w, h)
+            if side <= 0:
+                return
+            if w != h:
+                img = img.GetSubImage(wx.Rect((w - side) // 2, (h - side) // 2, side, side))
+            img = img.Scale(THUMB_SIZE, THUMB_SIZE, wx.IMAGE_QUALITY_HIGH)
+            img_idx = self.image_list.Add(img.ConvertToBitmap())
+            self._thumb_indices[key] = img_idx
+            for i, p in enumerate(self.parts):
+                if p.key == key:
+                    self.list.SetItemImage(i, img_idx)
+                    break
+        except Exception:
+            pass
+
+    def _on_select(self, event):
+        if self._suppress_select:
+            event.Skip()
+            return
+        # 多选时预览跟随最后点选的那一项
+        idx = event.GetIndex()
+        if 0 <= idx < len(self.parts):
+            self._load_preview(self.parts[idx])
+        self._update_context()
+        event.Skip()
+
+    def _on_focus(self, event):
+        if self._suppress_select:
+            event.Skip()
+            return
+        # 键盘上下移动焦点时同步预览，但避免与 _on_select 重复加载
+        idx = event.GetIndex()
+        part = self.parts[idx] if 0 <= idx < len(self.parts) else None
+        if part is not None and part is not self.selected:
+            self._load_preview(part)
+        event.Skip()
+
+    def _on_deselect(self, event):
+        if self._suppress_select:
+            event.Skip()
+            return
+        # 取消选择后若已无选中项，清空预览与当前元件
+        if not self._selected_parts():
+            self.selected = None
+            self._clear_previews()
+            self.info.SetValue("")
+        self._update_context()
+        event.Skip()
+
+    def _on_col_click(self, event):
+        # 点击库存/价格列：首次升序，再次降序，如此切换；切换列时重置为升序
+        col = event.GetColumn()
+        if col in SORTABLE_COLS:
+            selected_keys = {p.key for p in self._selected_parts()}
+            if self._sort_col == col and self._sort_asc:
+                self._sort_asc = False
+            else:
+                self._sort_asc = True
+            self._sort_col = col
+            # Python 排序稳定：同值保持原有相对顺序
+            self.parts.sort(key=lambda p: self._sort_value(col, p), reverse=not self._sort_asc)
+            self._refresh_list()
+            self._set_sort_headers()
+            # 排序后按 key 恢复原选中项（抑制事件，避免逐个重载预览）
+            self._suppress_select = True
+            try:
+                for i, p in enumerate(self.parts):
+                    if p.key in selected_keys:
+                        self.list.Select(i)
+            finally:
+                self._suppress_select = False
+            name = COLUMNS[col][0]
+            self._status(f"{name}已按{'升序' if self._sort_asc else '降序'}排列。")
+        event.Skip()
+
+    def _clear_previews(self):
+        self.photo_view.clear()
+        self._show_svg(self.sym_view, "")
+        self._show_svg(self.fp_view, "")
+        self.model3d_view.clear()
+
+    def _load_preview(self, part: PartInfo):
+        self.selected = part
+        self._show_info(part, "正在加载预览与库条目 ...")
+        self._clear_previews()
+        self._update_context()
+        # Pre-generate KiCad libraries in the background so placing is instant.
+        self._start_prewarm(part)
+        token = self._preview_token = self._preview_token + 1
+
+        # Paint a cached photo immediately (disk read only, no network), then
+        # refresh the full-size image in its own thread so it is never blocked
+        # by the (slower) CAD/SVG download below.
+        cached = self.api.get_cached_image_bytes(part) or self.api.get_cached_image_bytes(part, thumbnail=True)
+        if cached:
+            self.photo_view.set_image_bytes(cached)
+        self._load_photo(token, part)
+
+        def work():
+            svgs: dict[str, str] = {}
+            err: Exception | None = None
+            try:
+                svgs = self.api.get_preview_svgs(part)
+            except Exception as exc:
+                err = exc
+            wx.CallAfter(self._preview_done, token, part, svgs, err)
+
+        threading.Thread(target=work, daemon=True).start()
+        self._load_3d(part)
+
+    def _load_photo(self, token: int, part: PartInfo) -> None:
+        """Fetch the full-size product photo in parallel with SVG/3D previews."""
+        def work():
+            photo: bytes | None = None
+            try:
+                photo = self.api.get_part_image_bytes(part)
+            except Exception:
+                pass
+            if photo:
+                wx.CallAfter(self._photo_done, token, part, photo)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _photo_done(self, token: int, part: PartInfo, photo: bytes) -> None:
+        if token != self._preview_token or self.selected is not part:
+            return
+        self.photo_view.set_image_bytes(photo)
+
+    def _preview_done(
+        self, token: int, part: PartInfo, svgs: dict[str, str], err: Exception | None,
+    ):
+        if token != self._preview_token or self.selected is not part:
+            return
+        self.svgs = svgs
+        self._show_svg(self.sym_view, svgs.get("symbol", ""))
+        self._show_svg(self.fp_view, svgs.get("footprint", ""))
+        note = "" if not err else f"预览加载提示: {err}"
+        if not svgs.get("symbol") and not svgs.get("footprint"):
+            note = "未获取到官方 SVG 预览；可点击“保存”后由 KiCad 生成库文件。"
+        self._show_info(part, note)
+
+    def _load_3d(self, part: PartInfo):
+        token = self._preview_token
+        self.model3d_view.clear()
+
+        def work():
+            obj = None
+            err: Exception | None = None
+            try:
+                obj = self.api.get_3d_model_obj(part)
+            except Exception as exc:
+                err = exc
+            wx.CallAfter(self._3d_done, token, part, obj, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _3d_done(self, token: int, part: PartInfo, obj: str | None, err: Exception | None):
+        if token != self._preview_token or self.selected is not part:
+            return
+        if obj:
+            self.model3d_view.set_model(obj)
+        else:
+            self.model3d_view.clear()
+            note = "该元件暂无 3D 模型" if not err else f"3D 模型加载失败: {err}"
+            cur = self.info.GetValue()
+            if note not in cur:
+                self._show_info(part, note)
+
+    # ------------------------------------------------------------------
+    # Actions (all executed in background threads to keep the UI responsive)
+    # ------------------------------------------------------------------
+
+    def _run_action(self, fn):
+        targets = self._selected_parts()
+        if not targets or self._busy or self._placing:
+            return
+        label = targets[0].key if len(targets) == 1 else f"{len(targets)} 个元件"
+        self._set_busy(True, f"正在处理 {label} ...")
+
+        def work():
+            messages: list[str] = []
+            err: Exception | None = None
+            for part in targets:
+                try:
+                    msg = fn(part)
+                    if msg:
+                        messages.append(msg)
+                except Exception as exc:
+                    err = exc
+                    break
+            summary = "；".join(messages) or f"已处理 {len(targets)} 个元件"
+            wx.CallAfter(self._action_done, targets[0], summary, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _action_done(self, part: PartInfo, message: str, err: Exception | None):
+        self._set_busy(False)
+        if err is not None:
+            detail = "".join(traceback.format_exception_only(type(err), err)).strip()
+            self._status(f"操作失败: {detail}")
+            self._show_info(part, f"操作失败: {detail}")
+            wx.MessageBox(f"{detail}\n\n请查看 KiCad 消息面板或确认 API 已启用。", "操作失败", wx.OK | wx.ICON_ERROR)
+        else:
+            self._status(message)
+            self._show_info(part, message)
+
+    def _on_place(self, target: str):
+        targets = self._selected_parts()
+        if not targets or self._busy or self._placing:
+            return
+        if not self.session.is_open(CTX_SCHEMATIC if target == CTX_SCHEMATIC else CTX_PCB):
+            return
+        primary = targets[0]
+        batch = len(targets) > 1
+        self._placing = True
+        self._set_busy(True, (
+            f"正在准备 {len(targets)} 个元件并放置 ..." if batch
+            else f"正在准备 {primary.key} 并吸附到鼠标 ..."
+        ))
+        # Let the KiCad editor come to the front so the cursor-attached item is visible.
+        self.Lower()
+
+        def work():
+            if not batch:
+                part = primary
+                prep = self._ensure_prepared_bg(part)
+                if prep is None:
+                    raise RuntimeError("元件库准备失败，请查看 KiCad 消息面板")
+                pos = tuple(self.settings.get("symbol_position", [100.0, 100.0]))
+                pos_mm = (float(pos[0]), float(pos[1]))
+                if target == CTX_SCHEMATIC:
+                    if not prep.symbol_lib_id:
+                        raise RuntimeError("符号转换失败")
+                    _item, attached = self.session.place_symbol_interactive(prep.symbol_lib_id, pos_mm)
+                    msg = f"符号 {prep.symbol_lib_id}：{INTERACTIVE_HINT}" if attached else (
+                        f"已放置到原理图: {prep.symbol_lib_id} (位置 {pos_mm[0]:g}, {pos_mm[1]:g} mm)"
+                    )
+                else:
+                    if not prep.footprint_lib_id:
+                        raise RuntimeError("封装转换失败")
+                    _item, attached = self.session.place_footprint_interactive(prep.footprint_lib_id)
+                    msg = f"封装 {prep.footprint_lib_id}：{INTERACTIVE_HINT}" if attached else (
+                        f"已放置到 PCB: {prep.footprint_lib_id}"
+                    )
+                wx.CallAfter(self._place_done, part, msg, None, attached)
+                return
+
+            # 多选：一次只能吸附一个到鼠标，因此逐个放到错开的位置。
+            base = tuple(self.settings.get("symbol_position", [100.0, 100.0]))
+            bx, by = float(base[0]), float(base[1])
+            step = 25.4  # 1 英寸栅格，避免重叠
+            placed: list[str] = []
+            for i, part in enumerate(targets):
+                prep = self._ensure_prepared_bg(part)
+                if prep is None:
+                    raise RuntimeError(f"{part.key} 元件库准备失败")
+                pos_mm = (bx + (i % 8) * step, by + (i // 8) * step)
+                if target == CTX_SCHEMATIC:
+                    if not prep.symbol_lib_id:
+                        raise RuntimeError(f"{part.key} 符号转换失败")
+                    self.session.place_symbol(prep.symbol_lib_id, pos_mm)
+                    placed.append(prep.symbol_lib_id)
+                else:
+                    if not prep.footprint_lib_id:
+                        raise RuntimeError(f"{part.key} 封装转换失败")
+                    self.session.place_footprint(prep.footprint_lib_id, pos_mm)
+                    placed.append(prep.footprint_lib_id)
+            where = "原理图" if target == CTX_SCHEMATIC else "PCB"
+            msg = f"已批量放置 {len(placed)} 个元件到{where}: {', '.join(placed)}"
+            wx.CallAfter(self._place_done, primary, msg, None, False)
+
+        def runner():
+            try:
+                work()
+            except Exception as exc:
+                wx.CallAfter(self._place_done, primary, "", exc, False)
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _place_done(
+        self, part: PartInfo, message: str, err: Exception | None, attached: bool
+    ):
+        self._placing = False
+        self._set_busy(False)
+        if err is not None:
+            self.Raise()
+            detail = "".join(traceback.format_exception_only(type(err), err)).strip()
+            self._status(f"放置失败: {detail}")
+            self._show_info(part, f"放置失败: {detail}")
+            wx.MessageBox(
+                f"{detail}\n\n请确认 KiCad API 已启用，且当前没有正在进行的交互放置（按 Esc 取消）。",
+                "放置失败", wx.OK | wx.ICON_ERROR,
+            )
+        else:
+            self._status(message)
+            self._show_info(part, message)
+
+    def _on_save(self, mode: str):
+        def action(part: PartInfo) -> str:
+            res = self._ensure_saved(
+                part,
+                symbol=mode in ("symbol", "all"),
+                footprint=mode in ("footprint", "all"),
+                model3d=mode == "all",
+            )
+            return "；".join(res.messages) or "已保存到 KiCad 库"
+
+        self._run_action(action)
+
+    def _on_open_url(self, _event):
+        parts = self._selected_parts()
+        if not parts:
+            return
+        urls: list[str] = []
+        for part in parts:
+            url = part.url or (
+                f"https://www.lcsc.com/product-detail/{part.lcsc}.html" if part.lcsc else ""
+            )
+            if url and url not in urls:
+                urls.append(url)
+        if urls:
+            import webbrowser
+
+            for url in urls:
+                webbrowser.open(url)
+        else:
+            wx.MessageBox("所选元件没有可用的商城页面链接。", "提示", wx.OK | wx.ICON_INFORMATION)
+
+    def _on_settings(self, _event):
+        dlg = wx.Dialog(self, title="KiCad 库与放置设置", size=(520, 260))
+        panel = wx.Panel(dlg)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        grid = wx.FlexGridSizer(4, 2, 8, 8)
+        grid.AddGrowableCol(1)
+
+        lib_root = wx.TextCtrl(panel, value=self.settings.get("lib_root", ""))
+        nickname = wx.TextCtrl(panel, value=self.settings.get("lib_nickname", DEFAULT_LIB_NICKNAME))
+        pos = self.settings.get("symbol_position", [100.0, 100.0])
+        sx = wx.TextCtrl(panel, value=str(pos[0]))
+        sy = wx.TextCtrl(panel, value=str(pos[1]))
+
+        for label, ctrl in (
+            ("KiCad 库根目录", lib_root),
+            ("库昵称 (LIB_ID 前缀)", nickname),
+            ("原理图初始位置 X (mm)", sx),
+            ("原理图初始位置 Y (mm)", sy),
+        ):
+            grid.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(ctrl, 1, wx.EXPAND)
+        sizer.Add(grid, 0, wx.EXPAND | wx.ALL, 12)
+        tip = wx.StaticText(
+            panel,
+            label="元件将保存为 <库昵称>.kicad_sym、<库昵称>.pretty/ 与 <库昵称>.3dshapes/，\n"
+                  "并自动加入 KiCad 全局符号/封装库表（通过 IPC API 通知当前会话）。",
+        )
+        sizer.Add(tip, 0, wx.ALL, 12)
+        btns = dlg.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
+        sizer.Add(btns, 0, wx.EXPAND | wx.ALL, 10)
+        panel.SetSizer(sizer)
+        if dlg.ShowModal() == wx.ID_OK:
+            try:
+                self.settings["lib_root"] = lib_root.GetValue().strip() or self.settings["lib_root"]
+                self.settings["lib_nickname"] = nickname.GetValue().strip() or DEFAULT_LIB_NICKNAME
+                self.settings["symbol_position"] = [float(sx.GetValue()), float(sy.GetValue())]
+                self._save_settings()
+                self._prepared.clear()
+            except ValueError:
+                wx.MessageBox("坐标必须是数字。", "设置", wx.OK | wx.ICON_WARNING)
+        dlg.Destroy()
+
+    def _on_close(self, event):
+        self._save_settings()
+        event.Skip()
