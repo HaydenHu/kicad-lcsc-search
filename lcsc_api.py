@@ -85,11 +85,19 @@ class PartInfo:
     image_url: str = ""
     thumb_url: str = ""
     source: str = SOURCE_LCSC
+    component_id: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
         return self.lcsc or self.uuid
+
+    @property
+    def cn_page_url(self) -> str:
+        """立创商城中文站商品页（componentId 直达）。无 ID 时返回空。"""
+        if self.component_id:
+            return f"https://item.szlcsc.com/{self.component_id}.html"
+        return ""
 
     @property
     def display_name(self) -> str:
@@ -250,6 +258,7 @@ class LcscApi:
             image = big or small
             results.append({
                 "lcsc": item.get("componentCode", ""),
+                "component_id": str(item.get("componentId") or ""),
                 "name": item.get("componentName", ""),
                 "model": item.get("componentModelEn", ""),
                 "brand": item.get("componentBrandEn", ""),
@@ -306,6 +315,7 @@ class LcscApi:
                 image_url=str(item.get("image_url") or ""),
                 thumb_url=str(item.get("thumb_url") or item.get("image_url") or ""),
                 source=SOURCE_LCSC,
+                component_id=str(item.get("component_id") or ""),
                 extra={"attributes": item.get("attributes") or []},
             ))
         return parts, int(raw.get("total") or 0)

@@ -1153,7 +1153,8 @@ class LcscSearchFrame(wx.Frame):
             return
         urls: list[str] = []
         for part in parts:
-            url = part.url or (
+            # 立创商城中文站（item.szlcsc.com）优先；无商品 ID 时用中文站站内搜索。
+            url = part.cn_page_url or part.url or (
                 f"https://www.lcsc.com/product-detail/{part.lcsc}.html" if part.lcsc else ""
             )
             if url and url not in urls:
