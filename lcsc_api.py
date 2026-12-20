@@ -47,8 +47,15 @@ SVG_URLS = (
     "https://lceda.cn/api/products/{lcsc_id}/svgs",
     "https://easyeda.com/api/products/{lcsc_id}/svgs",
 )
-JLCPCB_SEARCH_API = (
-    "https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList"
+JLCPCB_SEARCH_PATH = (
+    "/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList"
+)
+# jlcpcb.com is occasionally unreachable from mainland China (TLS handshake
+# timeouts / 502 through proxies).  cart.jlcpcb.com serves the same public
+# endpoint and stays reachable, so try hosts in order as a fallback.
+JLCPCB_SEARCH_HOSTS = (
+    "https://jlcpcb.com",
+    "https://cart.jlcpcb.com",
 )
 
 # An arbitrary (but stable) anonymous browser identifier expected by the
@@ -209,10 +216,20 @@ class LcscApi:
             "Origin": "https://jlcpcb.com",
             "Referer": "https://jlcpcb.com/parts",
         }
-        raw = self._request_json(
-            JLCPCB_SEARCH_API, data=payload, headers=hdrs,
-            referer="https://jlcpcb.com/parts", origin="https://jlcpcb.com", retries=1,
-        )
+        raw: dict[str, Any] | None = None
+        last_error: Exception | None = None
+        for host in JLCPCB_SEARCH_HOSTS:
+            try:
+                raw = self._request_json(
+                    host + JLCPCB_SEARCH_PATH, data=payload, headers=hdrs,
+                    referer="https://jlcpcb.com/parts", origin="https://jlcpcb.com", retries=0,
+                )
+                break
+            except LcscApiError as exc:
+                last_error = exc
+                logging.warning("JLCPCB search via %s failed: %s", host, exc)
+        if raw is None:
+            raise LcscApiError(f"立创商城搜索失败（所有节点均不可用）: {last_error}")
         page_info = (raw.get("data") or {}).get("componentPageInfo") or {}
         results: list[dict[str, Any]] = []
         for item in page_info.get("list") or []:
