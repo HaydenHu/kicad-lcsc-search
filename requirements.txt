@@ -1,3 +1,10 @@
+# KiCad installs these into the plugin's own venv by running
+# "pip install -r requirements.txt".  pypi.org / files.pythonhosted.org are
+# often slow or blocked in mainland China, so use domestic mirrors by default.
+# Delete these two lines if you can reach pypi.org directly.
+--index-url https://pypi.tuna.tsinghua.edu.cn/simple
+--extra-index-url https://mirrors.aliyun.com/pypi/simple/
+
 easyeda2kicad>=1.0.1
 # KiCad 11 ships the complete kipy client (with PageSettings) in its own Python
 # environment; plugin venvs inherit it via include-system-site-packages.  Only

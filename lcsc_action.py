@@ -36,8 +36,54 @@ def _reload_plugin_modules() -> None:
             continue
 
 
+def _missing_dependencies() -> list[str]:
+    """Return third-party packages that KiCad failed to install on first run."""
+    checks = (
+        ("wx", "wxPython"),
+        ("easyeda2kicad", "easyeda2kicad"),
+        ("google.protobuf", "protobuf"),
+        ("pynng", "pynng"),
+        ("zstandard", "zstandard"),
+    )
+    missing: list[str] = []
+    for module, package in checks:
+        try:
+            __import__(module)
+        except ImportError:
+            missing.append(package)
+    return missing
+
+
+def _dependency_help(missing: list[str]) -> str:
+    pip = os.path.join(sys.prefix, "Scripts", "python.exe")
+    if not os.path.isfile(pip):
+        pip = "python"
+    return (
+        "缺少运行依赖：" + "、".join(missing) + "\n\n"
+        "KiCad 首次启动插件时会自动安装依赖，但网络（PyPI 无法访问）可能导致失败。\n"
+        "请手动安装一次，然后重新打开插件：\n\n"
+        f"  1. 打开 KiCad 的 Python 命令提示符；\n"
+        f"  2. 执行： \"{pip}\" -m pip install -i "
+        "https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt\n\n"
+        "requirements.txt 位于本插件目录。若已配置其他可用镜像，可去掉 -i 参数。"
+    )
+
+
 def main() -> int:
     _reload_plugin_modules()
+    missing = _missing_dependencies()
+    if missing:
+        msg = _dependency_help(missing)
+        print(msg, file=sys.stderr)
+        try:
+            import wx
+
+            if not wx.GetApp():
+                wx.App(False)
+            wx.MessageBox(msg, "LCSC / EasyEDA 搜索", wx.OK | wx.ICON_ERROR)
+        except Exception:
+            pass
+        return 1
     try:
         import wx
 
