@@ -1,7 +1,7 @@
 easyeda2kicad>=1.0.1
-# KiCad 11 kipy client is bundled in kipy_vendor/ (kicad-python 0.9.3 on PyPI
-# has a broken common_types.py missing PageSettings).  Its protobuf descriptors
-# require protobuf >= 7.35.1, plus pynng / zstandard at runtime.
+# KiCad 11 ships the complete kipy client (with PageSettings) in its own Python
+# environment; plugin venvs inherit it via include-system-site-packages.  Only
+# its transport dependencies need to be installed here.
 protobuf>=7.35.1
 pynng>=0.9.0
 zstandard>=0.20.0

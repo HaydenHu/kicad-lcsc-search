@@ -15,8 +15,8 @@
       "show-button": true,
       "scopes": ["schematic", "pcb", "symbol", "footprint"],
       "entrypoint": "lcsc_action.py",
-      "icons-light": ["icon_light_24.png", "icon_light_48.png"],
-      "icons-dark": ["icon_dark_24.png", "icon_dark_48.png"]
+      "icons-light": ["icons/icon_light_24.png", "icons/icon_light_48.png"],
+      "icons-dark": ["icons/icon_dark_24.png", "icons/icon_dark_48.png"]
     }
   ]
 }

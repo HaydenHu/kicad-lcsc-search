@@ -33,7 +33,8 @@ def ensure() -> str | None:
     """
     vendor = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kipy_vendor")
     vendor_kipy = os.path.join(vendor, "kipy")
-    if os.path.isdir(vendor_kipy) and vendor not in sys.path:
+    has_vendor = os.path.isdir(vendor_kipy)
+    if has_vendor and vendor not in sys.path:
         sys.path.insert(0, vendor)
 
     broken_loaded = False
@@ -44,32 +45,35 @@ def ensure() -> str | None:
     if pb is not None and not hasattr(pb, "PageSettings"):
         broken_loaded = True
 
-    # Self-heal the plugin virtual environment: if KiCad recreates it and pip
-    # restores the broken 0.9.3 wheel, replace it with the bundled KiCad 11 client.
-    try:
-        import site
-
-        dirs = list(site.getsitepackages())
+    # PCM packages have no vendor copy: they rely on KiCad 11's own complete
+    # kipy client (visible through the plugin venv's system site-packages).
+    # Only the local install carries a vendor copy that can self-heal a broken
+    # 0.9.3 wheel restored by pip.
+    if has_vendor:
         try:
-            dirs.append(site.getusersitepackages())
+            import site
+
+            dirs = list(site.getsitepackages())
+            try:
+                dirs.append(site.getusersitepackages())
+            except Exception:
+                pass
+            for sp in dirs:
+                target = os.path.join(sp, "kipy")
+                if not os.path.isdir(sp) or not os.access(sp, os.W_OK):
+                    continue
+                if os.path.abspath(target) == os.path.abspath(vendor_kipy):
+                    continue
+                if not _has_page_settings(os.path.join(target, "common_types.py")):
+                    shutil.copytree(vendor_kipy, target, dirs_exist_ok=True)
         except Exception:
             pass
-        for sp in dirs:
-            target = os.path.join(sp, "kipy")
-            if not os.path.isdir(sp) or not os.access(sp, os.W_OK):
-                continue
-            if os.path.abspath(target) == os.path.abspath(vendor_kipy):
-                continue
-            if not _has_page_settings(os.path.join(target, "common_types.py")):
-                shutil.copytree(vendor_kipy, target, dirs_exist_ok=True)
-    except Exception:
-        pass
 
     if broken_loaded:
         return (
             "检测到当前 KiCad 进程已加载存在缺陷的 kicad-python 0.9.3 "
-            "（kipy.common_types 缺少 PageSettings），导致放置符号失败。\n\n"
-            "插件已自动替换为完整的 KiCad 11 kipy 客户端，"
+            "（kipy.common_types 缺少 PageSettings），会导致放置符号失败。\n\n"
+            "插件需要使用 KiCad 11 自带的完整 kipy 客户端，"
             "请完全退出 KiCad 11 后重新启动，再点击工具栏图标即可正常放置。"
         )
     return None

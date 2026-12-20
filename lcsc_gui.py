@@ -229,7 +229,11 @@ class LcscSearchFrame(wx.Frame):
             bundle = wx.IconBundle()
             primary = None
             for name in ("icon_light_48.png", "icon_light_24.png", "icon_dark_48.png", "icon_dark_24.png"):
-                path = os.path.join(here, name)
+                # PCM packages put icons in plugins/icons/; local installs keep
+                # them next to the plugin entry point.
+                path = os.path.join(here, "icons", name)
+                if not os.path.isfile(path):
+                    path = os.path.join(here, name)
                 if not os.path.isfile(path):
                     continue
                 icon = wx.Icon(path, wx.BITMAP_TYPE_PNG)
