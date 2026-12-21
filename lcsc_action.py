@@ -12,6 +12,50 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+
+def _ensure_kipy_path() -> None:
+    """Make KiCad 11's bundled ``kipy`` importable from any Python environment.
+
+    KiCad ships ``kipy`` in its own interpreter (``bin/kipy``).  Plugin venvs
+    normally inherit it via ``include-system-site-packages``, but a PCM reinstall
+    or hand-built venv can drop that flag, leaving ``from kipy import KiCad``
+    failing with ``No module named 'kipy'``.  Locate kipy from ``sys.base_prefix``
+    and prepend its parent to sys.path.  No-op when kipy already imports.
+    """
+    try:
+        import kipy  # noqa: F401
+        return
+    except ImportError:
+        pass
+    base = getattr(sys, "base_prefix", None) or sys.prefix
+    ver = "python%d.%d" % (sys.version_info.major, sys.version_info.minor)
+    candidates = [
+        base,
+        os.path.join(base, "Lib", "site-packages"),
+        os.path.join(base, "lib", ver, "site-packages"),
+        os.path.join(base, "lib", ver, "dist-packages"),
+        os.path.join(base, "lib", "site-packages"),
+    ]
+    parent = os.path.dirname(base)
+    if parent and parent != base:
+        candidates += [
+            os.path.join(parent, "bin"),
+            os.path.join(parent, "bin", "Lib", "site-packages"),
+        ]
+    for d in candidates:
+        if d and d not in sys.path and os.path.isdir(os.path.join(d, "kipy")):
+            sys.path.insert(0, d)
+            return
+
+
+def _kipy_available() -> bool:
+    try:
+        import kipy  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 from kipy_bootstrap import ensure as _ensure_kipy11
 
 # KiCad keeps this process alive for a long time and caches imported modules.
@@ -70,6 +114,27 @@ def _dependency_help(missing: list[str]) -> str:
 
 
 def main() -> int:
+    # kipy must be importable before hot-reload imports lcsc_ipc, whose module
+    # top level does `from kipy import KiCad`.
+    _ensure_kipy_path()
+    if not _kipy_available():
+        style = wx.OK | wx.ICON_ERROR if "wx" in sys.modules else 0x00000010
+        msg = (
+            "找不到 KiCad 自带的 kipy 模块。\n\n"
+            "本插件依赖 KiCad 11 自带的 kipy（请勿用 PyPI 的 kicad-python 替代）。\n"
+            "请确认正在运行 KiCad 11，且安装目录下 bin\\kipy 存在，然后完全退出 KiCad 重启。\n\n"
+            f"当前 Python：{sys.executable}\n"
+            f"KiCad 目录：{getattr(sys, 'base_prefix', sys.prefix)}"
+        )
+        print(msg, file=sys.stderr)
+        try:
+            import wx as _wx
+            if not _wx.GetApp():
+                _wx.App(False)
+            _wx.MessageBox(msg, "LCSC / EasyEDA 搜索", style)
+        except Exception:
+            pass
+        return 1
     _reload_plugin_modules()
     missing = _missing_dependencies()
     if missing:
