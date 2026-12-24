@@ -1,11 +1,9 @@
 """KiCad 11 IPC API bridge (no legacy SWIG ``pcbnew`` imports).
 
-Uses the KiCad 11 ``kipy`` client shipped with this plugin (``kipy_vendor/``)
-or installed in the plugin virtual environment.  KiCad's official PyPI
-``kicad-python`` 0.9.3 wheel is internally inconsistent: its ``schematic.py``
-imports ``PageSettings`` which its own ``common_types.py`` does not define,
-so ``place_symbol_from_library`` always fails with an ImportError.  Bundling
-the complete KiCad 11 client avoids that failure entirely.
+Uses KiCad 11's own ``kipy`` client or the plugin's bundled ``kipy_bundled``
+fallback.  KiCad's official PyPI ``kicad-python`` 0.9.3 wheel is built against
+KiCad 10 and is internally inconsistent with KiCad 11, so it is never declared
+in requirements.txt.
 """
 
 from __future__ import annotations
@@ -26,6 +24,12 @@ CTX_SCHEMATIC = "schematic"
 CTX_PCB = "pcb"
 CTX_SYMBOL = "symbol"
 CTX_FOOTPRINT = "footprint"
+
+LCS_OK = 1
+LCS_NOT_FOUND = 2
+LCS_ALREADY_EXISTS = 4
+LLS_LOADED = 3
+LLS_ERROR = 4
 
 _DOC_TYPES = {
     CTX_SCHEMATIC: DocumentType.DOCTYPE_SCHEMATIC,
@@ -133,51 +137,115 @@ class KiCad11Session:
             return os.path.join(home, "Library", "Application Support", "kicad", "11.0")
         return os.path.join(home, ".config", "kicad", "11.0")
 
+    def _library_status(self, nickname: str, is_symbol: bool) -> tuple[int | None, str]:
+        """Return (LLS_* status, error message) for a global library row."""
+        cmd = library_commands_pb2.GetLibraryStatuses()
+        cmd.types.append(
+            library_types_pb2.LT_SYMBOL if is_symbol else library_types_pb2.LT_FOOTPRINT
+        )
+        cmd.scope = library_types_pb2.LTS_GLOBAL
+        resp = self._client.send(cmd, library_commands_pb2.LibraryStatusResponse)
+        for entry in getattr(resp, "libraries", []):
+            if entry.entry.nickname == nickname:
+                return entry.status, entry.error_message or ""
+        return None, ""
+
+    def _wait_library_loaded(
+        self, nickname: str, is_symbol: bool, timeout: float = 6.0
+    ) -> tuple[bool, int | None, str]:
+        """Wait until KiCad's in-memory library cache has actually loaded *nickname*.
+
+        KiCad 11 loads library tables asynchronously.  ``ReloadLibrary`` only
+        reloads an already-loaded library; a newly added row is picked up by
+        the async loader, so placing immediately after ``AddLibraryTableEntry``
+        can fail with ``symbol '<nick>:<name>' not found``.
+        """
+        deadline = time.monotonic() + timeout
+        status = None
+        err = ""
+        while True:
+            try:
+                status, err = self._library_status(nickname, is_symbol)
+                if status == LLS_LOADED:
+                    return True, status, ""
+                if status == LLS_ERROR:
+                    return False, status, err
+            except Exception as exc:
+                err = str(exc)
+            if time.monotonic() >= deadline:
+                return False, status, err
+            time.sleep(0.15)
+
     def ensure_library(
         self, nickname: str, uri: str, is_symbol: bool, description: str = "LCSC / EasyEDA"
     ) -> None:
-        """Register a library row (global table) and reload it in the running KiCad."""
+        """Register a library row (global table) and wait until KiCad loads it."""
         lib_type = (
             library_types_pb2.LT_SYMBOL if is_symbol else library_types_pb2.LT_FOOTPRINT
         )
         scope = library_types_pb2.LTS_GLOBAL
+        norm_uri = uri.replace("\\", "/")
         try:
-            if not self._has_library_entry(nickname, lib_type, is_symbol):
+            exists = self._has_library_entry(nickname, lib_type, is_symbol)
+            if not exists:
                 cmd = library_commands_pb2.AddLibraryTableEntry()
                 cmd.scope = scope
                 cmd.entry.nickname = nickname
-                cmd.entry.uri = uri
+                cmd.entry.uri = norm_uri
                 cmd.entry.type = lib_type
                 cmd.entry.scope = scope
                 cmd.entry.description = description
                 cmd.entry.writable = True
                 status = self._client.send(cmd, library_types_pb2.LibraryCommandStatus)
-                # kiapi.common.types.LibraryCommandStatus.Code.LCS_OK == 1
-                if status.code != 1:
-                    raise RuntimeError(status.error_message or "AddLibraryTableEntry failed")
-                self._registered_libs.add((nickname, is_symbol))
-            self.reload_library(nickname, is_symbol)
+                if status.code not in (LCS_OK, LCS_ALREADY_EXISTS):
+                    raise RuntimeError(
+                        status.error_message or f"AddLibraryTableEntry failed ({status.code})"
+                    )
+            elif not self._wait_library_loaded(nickname, is_symbol, timeout=1.0)[0]:
+                # A stale row may point at a library that no longer exists;
+                # update its URI before reloading.
+                cmd = library_commands_pb2.UpdateLibraryTableEntry()
+                cmd.scope = scope
+                cmd.entry.nickname = nickname
+                cmd.entry.uri = norm_uri
+                cmd.entry.type = lib_type
+                cmd.entry.scope = scope
+                cmd.entry.description = description
+                self._client.send(cmd, library_types_pb2.LibraryCommandStatus)
+            ok, status, err = (True, None, "")
+            for _ in range(2):
+                self.reload_library(nickname, is_symbol)
+                ok, status, err = self._wait_library_loaded(nickname, is_symbol, timeout=6.0)
+                if ok:
+                    self._registered_libs.add((nickname, is_symbol))
+                    return
+                if status == LLS_ERROR:
+                    break
+            raise RuntimeError(f"library '{nickname}' failed to load: {err or status}")
         except Exception:
+            self._registered_libs.discard((nickname, is_symbol))
             # Fallback: update KiCad's global library table file directly
             from lcsc_converter import write_lib_table_entry
 
             cfg = self._global_config_dir()
             table = os.path.join(cfg, "sym-lib-table" if is_symbol else "fp-lib-table")
             write_lib_table_entry(
-                table, nickname, uri.replace("\\", "/"),
+                table, nickname, norm_uri,
                 "sym" if is_symbol else "fp", description,
             )
             try:
                 self.reload_library(nickname, is_symbol)
+                self._wait_library_loaded(nickname, is_symbol, timeout=4.0)
             except Exception:
                 pass
 
-    def reload_library(self, nickname: str, is_symbol: bool) -> None:
+    def reload_library(self, nickname: str, is_symbol: bool) -> int | None:
         cmd = library_commands_pb2.ReloadLibrary()
         cmd.type = library_types_pb2.LT_SYMBOL if is_symbol else library_types_pb2.LT_FOOTPRINT
         cmd.scope = library_types_pb2.LTS_GLOBAL
         cmd.nickname.append(nickname)
-        self._client.send(cmd, library_types_pb2.LibraryCommandStatus)
+        status = self._client.send(cmd, library_types_pb2.LibraryCommandStatus)
+        return status.code
 
     # ------------------------------------------------------------------
     # Placement
@@ -186,15 +254,22 @@ class KiCad11Session:
     def _place_symbol_raw(
         self, sch, lib_id: str, pos: Vector2, kwargs: dict[str, Any]
     ) -> Any:
-        try:
-            return sch.place_symbol_from_library(lib_id, pos, **kwargs)
-        except Exception:
-            # Library table may still be loading asynchronously: reload and retry once
-            nickname = lib_id.partition(":")[0]
-            if ":" in lib_id:
+        nickname = lib_id.partition(":")[0]
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if attempt > 0:
                 self.reload_library(nickname, True)
-                time.sleep(0.25)
-            return sch.place_symbol_from_library(lib_id, pos, **kwargs)
+            if ":" in lib_id:
+                self._wait_library_loaded(nickname, True, timeout=5.0)
+            try:
+                return sch.place_symbol_from_library(lib_id, pos, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if "not found" not in str(exc).lower():
+                    raise
+                time.sleep(0.3)
+        assert last_exc is not None
+        raise last_exc
 
     def place_symbol(
         self, lib_id: str, position_mm: tuple[float, float] = (100.0, 100.0),
@@ -262,17 +337,23 @@ class KiCad11Session:
         from kipy.geometry import Angle
 
         layer = BoardLayer.Value("BL_B_Cu" if back_layer else "BL_F_Cu")
-        try:
-            return board.place_footprint_from_library(
-                lib_id, pos, orientation=Angle.from_degrees(orientation_deg), layer=layer
-            )
-        except Exception:
-            nickname = lib_id.partition(":")[0]
-            self.reload_library(nickname, False)
-            time.sleep(0.25)
-            return board.place_footprint_from_library(
-                lib_id, pos, orientation=Angle.from_degrees(orientation_deg), layer=layer
-            )
+        nickname = lib_id.partition(":")[0]
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if attempt > 0:
+                self.reload_library(nickname, False)
+            self._wait_library_loaded(nickname, False, timeout=5.0)
+            try:
+                return board.place_footprint_from_library(
+                    lib_id, pos, orientation=Angle.from_degrees(orientation_deg), layer=layer
+                )
+            except Exception as exc:
+                last_exc = exc
+                if "not found" not in str(exc).lower():
+                    raise
+                time.sleep(0.3)
+        assert last_exc is not None
+        raise last_exc
 
     def place_footprint(
         self,

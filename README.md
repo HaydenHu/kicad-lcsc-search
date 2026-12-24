@@ -14,7 +14,8 @@
 - **四类预览**：实物照片、3D 模型、符号、封装同屏显示（田字布局，双击实物/3D 可放大占满预览区）
 - **IPC 交互放置**：选中元件点「放置到原理图 / PCB」，元件吸附到鼠标指针，在编辑器中单击放下（`R` 旋转，`Esc` 取消）
 - **保存本地库**：符号库 `.kicad_sym`、封装库 `.pretty/`、3D 模型 `.3dshapes/`，自动加入 KiCad 全局库表
-- **排序与多选**：点击「库存」「价格」列标题切换升/降序；列表支持多选，可批量放置、保存、打开页面
+- **排序与多选**：点击「库存」「价格」列标题切换升/降序；列表支持多选，可批量放置、保存、打开页面和数据手册
+- **数据手册**：点「数据手册」在浏览器打开所选元件的 PDF；搜索结果无直链时自动从立创商城商品页提取，仍无则打开商品页供手动查找
 - **3D 模型**：使用立创 STEP 数据，软件光栅化渲染，无需外部 3D 引擎
 
 ---
@@ -23,9 +24,9 @@
 
 ### 方式一：插件管理器（推荐）
 
-1. 下载最新版 `kicad-lcsc-search-1.0.0-pcm.zip`
+1. 从 [Releases](https://github.com/HaydenHu/kicad-lcsc-search/releases/latest) 下载最新版 `kicad-lcsc-search-1.0.4-pcm.zip`
 2. KiCad → 工具 → 插件和内容管理器 → 从文件安装 → 选择该 zip
-3. 按提示重启 KiCad
+3. **完全退出并重启 KiCad**（重要：首次安装或升级后，KiCad 需要重启才会加载插件写入的全局库表，否则放置时可能报 `symbol 'LCSC_KICAD:xxx' not found`）
 
 ### 方式二：手动安装
 
@@ -37,7 +38,7 @@
 | macOS | `~/Library/Application Support/kicad/11.0/3rdparty/plugins/` |
 | Linux | `~/.config/kicad/11.0/3rdparty/plugins/` |
 
-**注意**：`kipy` 由 KiCad 11 自带，无需安装；其余依赖（wxPython、easyeda2kicad、protobuf、pynng、zstandard）由 KiCad 在首次运行时自动安装到插件独立 venv。`requirements.txt` 默认配置了清华 + 阿里镜像，国内网络可直接安装。
+**注意**：`kipy` 优先使用 KiCad 11 自带的版本；若 KiCad 安装缺少 kipy 组件，插件会自动回退到随包附带的 `kipy_bundled/kipy`（同样无需安装）。其余依赖（wxPython、easyeda2kicad、protobuf、pynng、zstandard）由 KiCad 在首次运行时自动安装到插件独立 venv。`requirements.txt` 默认配置了清华 + 阿里镜像，国内网络可直接安装。
 
 首次安装后按钮可能延迟几秒才响应，这是后台正在装依赖。若依赖安装失败，打开插件时会弹出窗口，直接给出手动安装命令。
 
@@ -52,6 +53,7 @@
    - **放置**：点「放置到原理图」或「放置到 PCB」，切回 KiCad 编辑器，移动鼠标到目标位置后单击放下
    - **保存库**：点「保存符号库」「保存封装库」或「保存符号+封装+3D」
    - **打开页面**：点「打开立创页面」在浏览器查看该元件详情
+   - **数据手册**：点「数据手册」打开 PDF 数据手册；支持多选，会自动去重后逐个打开
 
 ### 库设置
 
@@ -66,10 +68,13 @@
 ## 常见问题
 
 **Q: 打开插件没反应 / 提示缺依赖？**
-A: 依赖安装是后台进行的，首次使用请等待十几秒。若弹出依赖缺失窗口，按窗口里的命令手动安装即可（已带国内镜像参数）。
+A: 依赖安装是后台进行的，首次使用请等待十几秒。若弹出依赖缺失窗口，可直接点「是」自动安装；也可以双击插件目录下的 `install_dependencies.bat`（Windows 一键安装/修复依赖，自动创建插件 venv、清理中断安装的残留、使用清华+阿里镜像安装并校验），完成后重启 KiCad。窗口里也给出了手动 pip 命令作为兜底。
 
-**Q: 提示「放置符号失败」？**
-A: 早期版本误装 PyPI 的 `kicad-python 0.9.3`（缺 `PageSettings`）会导致此问题。本版本依赖 KiCad 11 自带的 kipy，若曾手动装过该包，请卸载后重启 KiCad。
+**Q: 报错「找不到 KiCad 自带的 kipy 模块」或「已找到 kipy 但导入失败」？**
+A: 多数是插件 venv 缺少 `protobuf` / `pynng` / `zstandard`（`import kipy` 依赖它们）。运行 `install_dependencies.bat` 即可修复；也可在插件目录执行 `"<插件 venv>\Scripts\python.exe" lcsc_action.py --diagnose` 查看具体缺失项。诊断输出中的 `kipy source` 会显示 `kicad`（使用 KiCad 自带）或 `bundled`（使用插件内置兜底副本）；若两者都不可用，说明安装包缺少 `kipy_bundled` 目录，或 KiCad 安装需要修复。
+
+**Q: 提示「放置符号失败」或 `symbol 'LCSC_KICAD:xxx' not found`？**
+A: 最常见原因是**首次安装/升级插件后没有完全退出并重启 KiCad 11**，导致新写入的全局库表未加载——重启 KiCad 后即可正常放置。若重启后仍失败，再检查是否曾手动装过 PyPI 的 `kicad-python 0.9.3`（缺 `PageSettings`，需卸载），并确认 `%APPDATA%\kicad\11.0\sym-lib-table` 中 `LCSC_KICAD` 条目对应的 `.kicad_sym` 文件存在。
 
 **Q: 3D 预览显示破面或不显示？**
 A: 该元件可能没有 STEP 数据；可点「保存符号+封装+3D」后由 KiCad 自行生成。

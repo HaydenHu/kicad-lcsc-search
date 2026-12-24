@@ -100,6 +100,20 @@ class PartInfo:
         return ""
 
     @property
+    def datasheet_url(self) -> str:
+        """Normalised datasheet link from the search result, ready to open."""
+        raw = (self.datasheet or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith("//"):
+            return "https:" + raw
+        if raw.startswith("/"):
+            return "https://www.lcsc.com" + raw
+        if raw.lower().startswith(("http://", "https://")):
+            return raw
+        return ""
+
+    @property
     def display_name(self) -> str:
         return self.model or self.name or self.lcsc or self.uuid
 
@@ -127,6 +141,8 @@ class LcscApi:
         self._3d_cache: dict[str, str | None] = {}
         self._objs_svg_cache: dict[str, dict[str, str]] = {}
         self._page_image_cache: dict[str, str | None] = {}
+        self._page_html_cache: dict[str, str] = {}
+        self._datasheet_cache: dict[str, str] = {}
         self.cache_dir = cache_dir
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
@@ -368,6 +384,66 @@ class LcscApi:
             except OSError:
                 continue
         return None
+
+    def _fetch_html(self, url: str, timeout: int = 12) -> str:
+        """Fetch and cache a product page as text (empty string on failure)."""
+        if url in self._page_html_cache:
+            return self._page_html_cache[url]
+        html = ""
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            html = raw.decode("utf-8", "replace")
+        except Exception:
+            html = ""
+        self._page_html_cache[url] = html
+        return html
+
+    def get_datasheet_url(self, part: PartInfo) -> str:
+        """Resolve a datasheet PDF link for *part*.
+
+        The search API usually supplies ``dataManualUrl``.  When it does not
+        (some extended parts and all EasyEDA-only parts), the 立创商城 product
+        page embeds the datasheet in a ``pdf_property`` JSON block.  Scraping
+        that block keeps the "数据手册" button useful for those parts too.
+        """
+        key = part.key
+        if key in self._datasheet_cache:
+            return self._datasheet_cache[key]
+        url = part.datasheet_url
+        if not url and (part.component_id or part.lcsc):
+            page_url = part.cn_page_url or (
+                f"https://www.lcsc.com/product-detail/{part.lcsc}.html" if part.lcsc else ""
+            )
+            if page_url:
+                html = self._fetch_html(page_url)
+                marker = re.search(r'"fileType"\s*:\s*"pdf_property"', html)
+                if marker:
+                    # The nearest detailVOList before the marker belongs to the
+                    # datasheet entry; ignore certification/ROHS PDFs.
+                    start = html.rfind('"detailVOList"', 0, marker.start())
+                    if start >= 0:
+                        links = re.findall(
+                            r'"(?:linkAddress|fileUrl)"\s*:\s*"([^"]+)"',
+                            html[start:marker.start()],
+                        )
+                        if links:
+                            link = links[-1].strip()
+                            if link.startswith("//"):
+                                url = "https:" + link
+                            elif link.startswith("/"):
+                                url = "https://item.szlcsc.com" + link
+                            elif link.lower().startswith(("http://", "https://")):
+                                url = link
+        self._datasheet_cache[key] = url
+        return url
 
     def _product_page_image_url(self, code: str) -> str | None:
         """Recover a product photo URL from the LCSC product page HTML.

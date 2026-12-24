@@ -362,7 +362,11 @@ class LcscSearchFrame(wx.Frame):
         self.save_fp_btn = wx.Button(panel, label="保存封装库", size=(-1, BTN_H))
         self.save_all_btn = wx.Button(panel, label="保存符号+封装+3D", size=(-1, BTN_H))
         self.open_url_btn = wx.Button(panel, label="打开立创页面", size=(-1, BTN_H))
-        for btn in (self.save_sym_btn, self.save_fp_btn, self.save_all_btn, self.open_url_btn):
+        self.datasheet_btn = wx.Button(panel, label="数据手册", size=(-1, BTN_H))
+        for btn in (
+            self.save_sym_btn, self.save_fp_btn, self.save_all_btn,
+            self.open_url_btn, self.datasheet_btn,
+        ):
             btn.SetBackgroundColour(UI_CARD)
             btn.SetForegroundColour(UI_TEXT)
             btn.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
@@ -456,6 +460,7 @@ class LcscSearchFrame(wx.Frame):
         self.save_fp_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_save("footprint"))
         self.save_all_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_save("all"))
         self.open_url_btn.Bind(wx.EVT_BUTTON, self._on_open_url)
+        self.datasheet_btn.Bind(wx.EVT_BUTTON, self._on_open_datasheet)
         self.Bind(wx.EVT_CLOSE, self._on_close)
 
     # ------------------------------------------------------------------
@@ -563,6 +568,8 @@ class LcscSearchFrame(wx.Frame):
         self.save_fp_btn.Enable(enabled)
         self.save_all_btn.Enable(enabled)
         self.open_url_btn.Enable(has_selection)
+        self.datasheet_btn.Enable(has_selection)
+        self.datasheet_btn.SetToolTip("打开所选元件的数据手册（PDF）；无直链时从立创商城商品页查找")
         self.place_sch_btn.SetToolTip(
             "通过 IPC 放置符号并吸附到鼠标，移动后在原理图单击放下（R 旋转，Esc 取消）"
             if self.session.is_open(CTX_SCHEMATIC) else "请先在 KiCad 中打开原理图编辑器"
@@ -598,8 +605,8 @@ class LcscSearchFrame(wx.Frame):
             f"型号: {part.display_name}    品牌: {part.brand or '-'}",
             f"封装: {part.package or '-'}    库存: {part.stock or '-'}    价格: {part.price or '-'}",
         ]
-        if part.datasheet:
-            lines.append(f"数据手册: {part.datasheet}")
+        if part.datasheet_url:
+            lines.append(f"数据手册: {part.datasheet_url}  （点击“数据手册”按钮打开）")
         if message:
             lines.append(message)
         self.info.SetValue("\n".join(lines))
@@ -1127,8 +1134,14 @@ class LcscSearchFrame(wx.Frame):
             detail = "".join(traceback.format_exception_only(type(err), err)).strip()
             self._status(f"放置失败: {detail}")
             self._show_info(part, f"放置失败: {detail}")
+            hint = "请确认 KiCad API 已启用，且当前没有正在进行的交互放置（按 Esc 取消）。"
+            if "not found" in detail.lower():
+                hint += (
+                    "\n\n若提示找不到 LCSC_KICAD 库中的符号/封装，请完全退出并重启 KiCad 11："
+                    "首次安装本插件或更新库表后，KiCad 需要重启才会加载新的全局库表。"
+                )
             wx.MessageBox(
-                f"{detail}\n\n请确认 KiCad API 已启用，且当前没有正在进行的交互放置（按 Esc 取消）。",
+                f"{detail}\n\n{hint}",
                 "放置失败", wx.OK | wx.ICON_ERROR,
             )
         else:
@@ -1166,6 +1179,60 @@ class LcscSearchFrame(wx.Frame):
                 webbrowser.open(url)
         else:
             wx.MessageBox("所选元件没有可用的商城页面链接。", "提示", wx.OK | wx.ICON_INFORMATION)
+
+    def _on_open_datasheet(self, _event):
+        """Open the datasheet PDF for every selected part (deduplicated)."""
+        parts = self._selected_parts()
+        if not parts or self._busy:
+            return
+        self._set_busy(True, "正在获取数据手册链接 ...")
+
+        def work():
+            urls: list[str] = []
+            no_link: list[PartInfo] = []
+            for part in parts:
+                try:
+                    url = self.api.get_datasheet_url(part)
+                except Exception:
+                    url = ""
+                if url:
+                    if url not in urls:
+                        urls.append(url)
+                else:
+                    no_link.append(part)
+            wx.CallAfter(self._datasheet_done, urls, no_link)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _datasheet_done(self, urls: list[str], no_link: list[PartInfo]):
+        self._set_busy(False)
+        import webbrowser
+
+        if not urls:
+            # 没有直链时退回中文站商品页，用户可在页面内点击“数据手册”。
+            pages: list[str] = []
+            for part in no_link:
+                page = part.cn_page_url or part.url or (
+                    f"https://www.lcsc.com/product-detail/{part.lcsc}.html" if part.lcsc else ""
+                )
+                if page and page not in pages:
+                    pages.append(page)
+            if pages:
+                for page in pages:
+                    webbrowser.open(page)
+                self._status("未找到直接数据手册链接，已打开立创商城商品页，请在页面内点击“数据手册”。")
+            else:
+                wx.MessageBox("所选元件没有可用的数据手册链接。", "提示", wx.OK | wx.ICON_INFORMATION)
+            return
+
+        for url in urls:
+            webbrowser.open(url)
+        note = f"已打开 {len(urls)} 个数据手册。"
+        if no_link:
+            note += f"另有 {len(no_link)} 个元件未找到直链。"
+        self._status(note)
+        if self.selected is not None:
+            self._show_info(self.selected, note)
 
     def _on_settings(self, _event):
         dlg = wx.Dialog(self, title="KiCad 库与放置设置", size=(520, 260))
