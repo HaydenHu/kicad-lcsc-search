@@ -54,6 +54,52 @@ COLUMNS = [
 ]
 
 THUMB_SIZE = 56
+# 自适应列宽：缩略图列保证容纳 56px 图片，其余列常规保底 44px；
+# 极窄窗口下允许进一步压缩到 24px，避免出现水平滚动条。
+COL_PHOTO_MIN = max(58, THUMB_SIZE + 2)
+COL_TEXT_MIN = 44
+COL_TIGHT_MIN = 24
+COL_MIN_WIDTHS = [COL_PHOTO_MIN] + [COL_TEXT_MIN] * (len(COLUMNS) - 1)
+
+
+def compute_column_widths(target: int) -> list[int]:
+    """按基准列宽比例把 ``target`` 像素分配给表格各列。
+
+    当 ``target == sum(基准列宽)`` 时结果恰好等于 COLUMNS 原始宽度；
+    变宽/变窄时各列按“超出保底宽度的弹性部分”等比缩放，缩略图列始终完整。
+    """
+    base = [w for _, w in COLUMNS]
+    n = len(base)
+    target = max(COL_PHOTO_MIN + COL_TIGHT_MIN * (n - 1), int(target))
+
+    if target >= sum(COL_MIN_WIDTHS):
+        flex = [max(0, base[i] - COL_MIN_WIDTHS[i]) for i in range(n)]
+        extra = target - sum(COL_MIN_WIDTHS)
+        total_flex = sum(flex)
+        if total_flex > 0:
+            widths = [
+                COL_MIN_WIDTHS[i] + int(round(extra * flex[i] / total_flex))
+                for i in range(n)
+            ]
+        else:
+            widths = list(COL_MIN_WIDTHS)
+    else:
+        # 极窄窗口：只保住缩略图列，其余列按基准比例压缩
+        rest = target - COL_PHOTO_MIN
+        weights = base[1:]
+        total_w = sum(weights)
+        widths = [COL_PHOTO_MIN] + [
+            max(COL_TIGHT_MIN, int(round(rest * w / total_w))) for w in weights
+        ]
+
+    # 修正取整误差，从最宽的非缩略图列吸收差值，保证总宽精确贴合
+    diff = target - sum(widths)
+    if diff:
+        idx = max(range(1, n), key=lambda i: widths[i])
+        widths[idx] = max(COL_TIGHT_MIN, widths[idx] + diff)
+    return widths
+
+
 STOCK_COL = next((i for i, (n, _) in enumerate(COLUMNS) if n == "库存"), 5)
 PRICE_COL = next((i for i, (n, _) in enumerate(COLUMNS) if n == "价格"), 6)
 SORTABLE_COLS = (STOCK_COL, PRICE_COL)
@@ -197,6 +243,10 @@ class LcscSearchFrame(wx.Frame):
         self._sort_asc = True
         # 重建/排序列表期间抑制选择事件，避免预览被反复重载
         self._suppress_select = False
+        # 上次自适应的表格目标宽度，避免重复 SetColumnWidth 造成闪烁
+        self._last_col_total = 0
+        # 程序化调整 sash 时抑制 sash 事件，避免覆盖用户保存的比例
+        self._applying_sash = False
 
         base = session.plugin_settings_path or os.path.join(
             os.path.expanduser("~"), "Documents", "KiCad", "11.0", PLUGIN_IDENTIFIER
@@ -308,16 +358,38 @@ class LcscSearchFrame(wx.Frame):
         top.Add(self.settings_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         root.Add(top, 0, wx.EXPAND)
 
-        body = wx.BoxSizer(wx.HORIZONTAL)
+        # --- 主体：左右可拖拽分割（左：搜索结果/信息；右：按钮/预览）
+        body = self.body_split = wx.SplitterWindow(
+            panel, style=wx.SP_LIVE_UPDATE | wx.SP_3D
+        )
+        body.SetBackgroundColour(UI_BG)
+        body.SetMinimumPaneSize(340)
+        # 不使用 sash gravity：首次布局前 gravity 会把尺寸增量直接加到初始 sash，
+        # 造成比例错乱；尺寸变化统一由 _on_*_split_size 按保存比例重算。
+        body.SetSashGravity(0.0)
 
-        # --- 左栏：结果、信息、操作、状态
-        left = wx.BoxSizer(wx.VERTICAL)
+        # --- 左栏：上下可拖拽分割（上：搜索结果；下：元件信息/状态）
+        left_pane = wx.Panel(body)
+        left_pane.SetBackgroundColour(UI_BG)
+        v_split = self.results_split = wx.SplitterWindow(
+            left_pane, style=wx.SP_LIVE_UPDATE | wx.SP_3D
+        )
+        v_split.SetBackgroundColour(UI_BG)
+        v_split.SetMinimumPaneSize(140)
+        v_split.SetSashGravity(0.0)
+        for splitter in (body, v_split):
+            if hasattr(splitter, "SetHoverSashColor"):
+                splitter.SetHoverSashColor(UI_ACCENT)
+
+        # 上窗格：搜索结果列表
+        results_pane = wx.Panel(v_split)
+        results_pane.SetBackgroundColour(UI_BG)
         self.image_list = wx.ImageList(THUMB_SIZE, THUMB_SIZE)
         self._thumb_indices: dict[str, int] = {}
         placeholder = self._make_placeholder_bitmap()
         self._thumb_placeholder_idx = self.image_list.Add(placeholder)  # index 0
 
-        results_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "  搜索结果")
+        results_box = wx.StaticBoxSizer(wx.VERTICAL, results_pane, "  搜索结果（拖拽分隔条调整大小，列宽自适应）")
         sb = results_box.GetStaticBox()
         sb.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         sb.SetForegroundColour(UI_ACCENT_DARK)
@@ -332,47 +404,27 @@ class LcscSearchFrame(wx.Frame):
         # 否则每个列标题前都会出现相机图标并挤掉文字。
         for i in range(len(COLUMNS)):
             self._set_column_title(i, COLUMNS[i][0])
-        self.list.SetMinSize((-1, 200))
+        self.list.SetMinSize((-1, 120))
+        self.list.Bind(wx.EVT_SIZE, self._on_list_size)
         results_box.Add(self.list, 1, wx.EXPAND | wx.ALL, 4)
-        left.Add(results_box, 1, wx.EXPAND | wx.ALL, 4)
+        results_pane.SetSizer(results_box)
 
-        info_label = wx.StaticText(panel, label="元件信息")
+        # 下窗格：元件信息 + 状态栏
+        bottom_pane = wx.Panel(v_split)
+        bottom_pane.SetBackgroundColour(UI_BG)
+        bottom = wx.BoxSizer(wx.VERTICAL)
+        info_label = wx.StaticText(bottom_pane, label="元件信息")
         info_label.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         info_label.SetForegroundColour(UI_ACCENT_DARK)
-        left.Add(info_label, 0, wx.LEFT | wx.TOP, 6)
+        bottom.Add(info_label, 0, wx.LEFT | wx.TOP, 6)
         self.info = wx.TextCtrl(
-            panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_NO_VSCROLL, size=(-1, 78)
+            bottom_pane, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_NO_VSCROLL, size=(-1, 78)
         )
         self.info.SetBackgroundColour(UI_CARD)
         self.info.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
-        left.Add(self.info, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+        bottom.Add(self.info, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
 
-        BTN_H = 40
-        primary = wx.BoxSizer(wx.HORIZONTAL)
-        self.place_sch_btn = wx.Button(panel, label="放置到原理图", size=(-1, BTN_H))
-        self.place_pcb_btn = wx.Button(panel, label="放置到 PCB", size=(-1, BTN_H))
-        for btn in (self.place_sch_btn, self.place_pcb_btn):
-            btn.SetBackgroundColour(UI_ACCENT)
-            btn.SetForegroundColour(wx.Colour(255, 255, 255))
-            btn.SetFont(wx.Font(11, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
-            primary.Add(btn, 1, wx.ALL, 3)
-
-        secondary = wx.BoxSizer(wx.HORIZONTAL)
-        self.save_sym_btn = wx.Button(panel, label="保存符号库", size=(-1, BTN_H))
-        self.save_fp_btn = wx.Button(panel, label="保存封装库", size=(-1, BTN_H))
-        self.save_all_btn = wx.Button(panel, label="保存符号+封装+3D", size=(-1, BTN_H))
-        self.open_url_btn = wx.Button(panel, label="打开立创页面", size=(-1, BTN_H))
-        self.datasheet_btn = wx.Button(panel, label="数据手册", size=(-1, BTN_H))
-        for btn in (
-            self.save_sym_btn, self.save_fp_btn, self.save_all_btn,
-            self.open_url_btn, self.datasheet_btn,
-        ):
-            btn.SetBackgroundColour(UI_CARD)
-            btn.SetForegroundColour(UI_TEXT)
-            btn.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
-            secondary.Add(btn, 1, wx.ALL, 3)
-
-        status_panel = wx.Panel(panel)
+        status_panel = wx.Panel(bottom_pane)
         status_panel.SetBackgroundColour(wx.Colour(229, 238, 250))
         self.status = wx.StaticText(
             status_panel,
@@ -382,15 +434,46 @@ class LcscSearchFrame(wx.Frame):
         status_sizer = wx.BoxSizer(wx.HORIZONTAL)
         status_sizer.Add(self.status, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         status_panel.SetSizer(status_sizer)
-        left.Add(status_panel, 0, wx.EXPAND | wx.ALL, 4)
-        body.Add(left, 5, wx.EXPAND | wx.LEFT | wx.TOP | wx.BOTTOM, 6)
+        bottom.Add(status_panel, 0, wx.EXPAND | wx.ALL, 4)
+        bottom_pane.SetSizer(bottom)
+        v_split.SplitHorizontally(results_pane, bottom_pane, -1)
+        left_sizer = wx.BoxSizer(wx.VERTICAL)
+        left_sizer.Add(v_split, 1, wx.EXPAND)
+        left_pane.SetSizer(left_sizer)
 
         # --- 右栏：操作按钮在上 + 2×2 等大正方形田字预览在下
+        right_pane = wx.Panel(body)
+        right_pane.SetBackgroundColour(UI_BG)
         right = wx.BoxSizer(wx.VERTICAL)
+        BTN_H = 40
+        primary = wx.BoxSizer(wx.HORIZONTAL)
+        self.place_sch_btn = wx.Button(right_pane, label="放置到原理图", size=(-1, BTN_H))
+        self.place_pcb_btn = wx.Button(right_pane, label="放置到 PCB", size=(-1, BTN_H))
+        for btn in (self.place_sch_btn, self.place_pcb_btn):
+            btn.SetBackgroundColour(UI_ACCENT)
+            btn.SetForegroundColour(wx.Colour(255, 255, 255))
+            btn.SetFont(wx.Font(11, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+            primary.Add(btn, 1, wx.ALL, 3)
+
+        secondary = wx.BoxSizer(wx.HORIZONTAL)
+        self.save_sym_btn = wx.Button(right_pane, label="保存符号库", size=(-1, BTN_H))
+        self.save_fp_btn = wx.Button(right_pane, label="保存封装库", size=(-1, BTN_H))
+        self.save_all_btn = wx.Button(right_pane, label="保存符号+封装+3D", size=(-1, BTN_H))
+        self.open_url_btn = wx.Button(right_pane, label="打开立创页面", size=(-1, BTN_H))
+        self.datasheet_btn = wx.Button(right_pane, label="数据手册", size=(-1, BTN_H))
+        for btn in (
+            self.save_sym_btn, self.save_fp_btn, self.save_all_btn,
+            self.open_url_btn, self.datasheet_btn,
+        ):
+            btn.SetBackgroundColour(UI_CARD)
+            btn.SetForegroundColour(UI_TEXT)
+            btn.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+            secondary.Add(btn, 1, wx.ALL, 3)
+
         right.Add(primary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
         right.Add(secondary, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
 
-        grid = self.preview_grid = SquareGridPanel(panel)
+        grid = self.preview_grid = SquareGridPanel(right_pane)
         cells = (
             ("实物照片", lambda sb: ProductPhotoPanel(sb), "photo_view"),
             ("3D 预览", lambda sb: Preview3DPanel(sb), "model3d_view"),
@@ -404,12 +487,16 @@ class LcscSearchFrame(wx.Frame):
         self.photo_view.SetToolTip("双击放大到整个预览区，再次双击还原")
         self.model3d_view.SetToolTip("双击放大到整个预览区，再次双击还原")
         right.Add(grid, 1, wx.EXPAND | wx.ALL, 4)
-        body.Add(right, 6, wx.EXPAND | wx.RIGHT | wx.TOP | wx.BOTTOM, 6)
+        right_pane.SetSizer(right)
+        body.SplitVertically(left_pane, right_pane, -1)
 
-        root.Add(body, 1, wx.EXPAND)
+        root.Add(body, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 4)
         panel.SetSizer(root)
         self._set_status_font()
+        self._bind_splitters()
         self._bind_events()
+        wx.CallAfter(self._apply_sash_positions)
+        wx.CallAfter(self._resize_columns)
 
     @staticmethod
     def _make_placeholder_bitmap() -> wx.Bitmap:
@@ -443,6 +530,117 @@ class LcscSearchFrame(wx.Frame):
 
     def _set_status_font(self):
         self.status.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+
+    SASH_H_DEFAULT = 0.455
+    SASH_V_DEFAULT = 0.78
+
+    def _bind_splitters(self):
+        self.body_split.Bind(wx.EVT_SPLITTER_SASH_POS_CHANGED, self._on_body_sash)
+        self.results_split.Bind(wx.EVT_SPLITTER_SASH_POS_CHANGED, self._on_results_sash)
+        self.body_split.Bind(wx.EVT_SPLITTER_DOUBLECLICKED, self._on_sash_reset)
+        self.results_split.Bind(wx.EVT_SPLITTER_DOUBLECLICKED, self._on_sash_reset)
+        # 窗口整体拉伸时，按用户保存的比例同步调整两个分隔条
+        self.body_split.Bind(wx.EVT_SIZE, self._on_body_split_size)
+        self.results_split.Bind(wx.EVT_SIZE, self._on_results_split_size)
+
+    def _ratio_bounds(self, split: wx.SplitterWindow, ratio: float) -> float:
+        lo, hi = (0.20, 0.80) if split is self.body_split else (0.20, 0.90)
+        return max(lo, min(hi, ratio))
+
+    def _split_extent(self, split: wx.SplitterWindow) -> int:
+        size = split.GetClientSize()
+        return size.Width if split is self.body_split else size.Height
+
+    def _sash_ready(self, split: wx.SplitterWindow) -> bool:
+        """忽略窗口尚未布局完成时的伪 sash 事件（此时尺寸可能只有 20px）。"""
+        return self._split_extent(split) >= max(200, split.GetMinimumPaneSize() * 2)
+
+    def _set_sash_by_ratio(self, split: wx.SplitterWindow, ratio: float) -> None:
+        """按当前分隔条尺寸与保存比例重设 sash 位置。"""
+        if not self._sash_ready(split):
+            return
+        ratio = self._ratio_bounds(split, ratio)
+        want = int(self._split_extent(split) * ratio)
+        if abs(split.GetSashPosition() - want) <= 1:
+            return
+        self._applying_sash = True
+        try:
+            split.SetSashPosition(want)
+        finally:
+            self._applying_sash = False
+
+    def _apply_sash_positions(self):
+        """Restore the user's draggable splitter ratios (or defaults)."""
+        try:
+            h_ratio = float(self.settings.get("split_h_ratio", self.SASH_H_DEFAULT))
+            v_ratio = float(self.settings.get("split_v_ratio", self.SASH_V_DEFAULT))
+            self._set_sash_by_ratio(self.body_split, h_ratio)
+            self._set_sash_by_ratio(self.results_split, v_ratio)
+        except Exception:
+            pass
+        self._resize_columns()
+
+    def _on_body_split_size(self, event):
+        if not self._applying_sash:
+            h_ratio = float(self.settings.get("split_h_ratio", self.SASH_H_DEFAULT))
+            self._set_sash_by_ratio(self.body_split, h_ratio)
+        event.Skip()
+
+    def _on_results_split_size(self, event):
+        if not self._applying_sash:
+            v_ratio = float(self.settings.get("split_v_ratio", self.SASH_V_DEFAULT))
+            self._set_sash_by_ratio(self.results_split, v_ratio)
+        event.Skip()
+
+    def _on_body_sash(self, event):
+        if not self._applying_sash and self._sash_ready(self.body_split):
+            w = self._split_extent(self.body_split)
+            ratio = self._ratio_bounds(self.body_split, self.body_split.GetSashPosition() / w)
+            self.settings["split_h_ratio"] = round(ratio, 4)
+            self._save_settings()
+        self._resize_columns()
+        event.Skip()
+
+    def _on_results_sash(self, event):
+        if not self._applying_sash and self._sash_ready(self.results_split):
+            h = self._split_extent(self.results_split)
+            ratio = self._ratio_bounds(self.results_split, self.results_split.GetSashPosition() / h)
+            self.settings["split_v_ratio"] = round(ratio, 4)
+            self._save_settings()
+        self._resize_columns()
+        event.Skip()
+
+    def _on_sash_reset(self, event):
+        """Double-click a sash to restore the default split ratio (no folding)."""
+        if event.GetEventObject() is self.body_split:
+            self.settings["split_h_ratio"] = self.SASH_H_DEFAULT
+        else:
+            self.settings["split_v_ratio"] = self.SASH_V_DEFAULT
+        self._save_settings()
+        self._apply_sash_positions()
+        self._resize_columns()
+        event.Veto()
+
+    def _on_list_size(self, event):
+        self._resize_columns()
+        event.Skip()
+
+    def _resize_columns(self) -> None:
+        """让表格列宽随分隔条/窗口宽度等比缩放，避免固定列宽出现横向滚动条。"""
+        try:
+            # 原生 ListCtrl 的 GetClientSize 已扣除竖直滚动条宽度，
+            # 无需再减 SYS_VSCROLL_X；留 2px 余量避免触发水平滚动条。
+            avail = self.list.GetClientSize().Width
+            target = max(200, avail - 2)
+            if target == self._last_col_total:
+                return
+            widths = compute_column_widths(target)
+            for i, width in enumerate(widths):
+                if self.list.GetColumnWidth(i) != width:
+                    self.list.SetColumnWidth(i, width)
+            self._last_col_total = target
+        except Exception:
+            pass
 
     def _bind_events(self):
         self.search_btn.Bind(wx.EVT_BUTTON, self._on_search)
@@ -512,6 +710,8 @@ class LcscSearchFrame(wx.Frame):
                 self.list.SetItem(idx, 7, p.part_type or p.category)
         finally:
             self._suppress_select = False
+        # 结果行数变化可能导致竖直滚动条出现/消失，需同步重算列宽
+        wx.CallAfter(self._resize_columns)
 
     def _set_column_title(self, col: int, title: str) -> None:
         """Set a column header text with no image, tolerating wx API differences.
@@ -1235,7 +1435,14 @@ class LcscSearchFrame(wx.Frame):
             self._show_info(self.selected, note)
 
     def _on_settings(self, _event):
-        dlg = wx.Dialog(self, title="KiCad 库与放置设置", size=(520, 260))
+        dlg = wx.Dialog(
+            self,
+            title="KiCad 库与放置设置",
+            size=(560, 300),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        dlg.SetAffirmativeId(wx.ID_OK)
+        dlg.SetEscapeId(wx.ID_CANCEL)
         panel = wx.Panel(dlg)
         sizer = wx.BoxSizer(wx.VERTICAL)
         grid = wx.FlexGridSizer(4, 2, 8, 8)
@@ -1262,19 +1469,30 @@ class LcscSearchFrame(wx.Frame):
                   "并自动加入 KiCad 全局符号/封装库表（通过 IPC API 通知当前会话）。",
         )
         sizer.Add(tip, 0, wx.ALL, 12)
-        btns = dlg.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
-        sizer.Add(btns, 0, wx.EXPAND | wx.ALL, 10)
         panel.SetSizer(sizer)
-        if dlg.ShowModal() == wx.ID_OK:
-            try:
-                self.settings["lib_root"] = lib_root.GetValue().strip() or self.settings["lib_root"]
-                self.settings["lib_nickname"] = nickname.GetValue().strip() or DEFAULT_LIB_NICKNAME
-                self.settings["symbol_position"] = [float(sx.GetValue()), float(sy.GetValue())]
-                self._save_settings()
-                self._prepared.clear()
-            except ValueError:
-                wx.MessageBox("坐标必须是数字。", "设置", wx.OK | wx.ICON_WARNING)
-        dlg.Destroy()
+
+        # 标准按钮由 dlg 创建，必须挂到 dlg 自己的 sizer；
+        # 挂进 panel 的 sizer 会触发 wx 4.4 的 CheckExpectedParentIs 断言，
+        # 在插件的异常处理器下表现为点击「库设置」无响应/卡死。
+        btns = dlg.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
+        dlg_sizer = wx.BoxSizer(wx.VERTICAL)
+        dlg_sizer.Add(panel, 1, wx.EXPAND)
+        dlg_sizer.Add(btns, 0, wx.EXPAND | wx.ALL, 10)
+        dlg.SetSizer(dlg_sizer)
+        dlg.CentreOnParent()
+
+        try:
+            if dlg.ShowModal() == wx.ID_OK:
+                try:
+                    self.settings["lib_root"] = lib_root.GetValue().strip() or self.settings["lib_root"]
+                    self.settings["lib_nickname"] = nickname.GetValue().strip() or DEFAULT_LIB_NICKNAME
+                    self.settings["symbol_position"] = [float(sx.GetValue()), float(sy.GetValue())]
+                    self._save_settings()
+                    self._prepared.clear()
+                except ValueError:
+                    wx.MessageBox("坐标必须是数字。", "设置", wx.OK | wx.ICON_WARNING)
+        finally:
+            dlg.Destroy()
 
     def _on_close(self, event):
         self._save_settings()
