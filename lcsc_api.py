@@ -57,6 +57,8 @@ JLCPCB_SEARCH_HOSTS = (
     "https://jlcpcb.com",
     "https://cart.jlcpcb.com",
 )
+# 立创商城中文站搜索页（服务端渲染，__NEXT_DATA__ 内含人民币价格与国内库存）
+SZLCSC_SEARCH_URL = "https://so.szlcsc.com/global.html"
 
 # An arbitrary (but stable) anonymous browser identifier expected by the
 # EasyEDA component search endpoint.
@@ -221,6 +223,72 @@ class LcscApi:
     # Search
     # ------------------------------------------------------------------
 
+    def _search_szlcsc_raw(
+        self, keyword: str, page: int, page_size: int
+    ) -> dict[str, Any]:
+        """Query 立创商城中文站 SSR data (RMB prices, mainland stock).
+
+        ``so.szlcsc.com/global.html`` embeds the full first-page result set in
+        ``__NEXT_DATA__``: ``productVO.productPriceList[0].productPrice`` is the
+        1-piece CNY price and ``productVO.productId`` is the numeric ID used by
+        ``item.szlcsc.com/<id>.html``.
+        """
+        params = {"k": keyword}
+        if page > 1:
+            params["page"] = str(page)
+        url = SZLCSC_SEARCH_URL + "?" + urllib.parse.urlencode(params)
+        html = self._fetch_html(url, timeout=14)
+        if not html or "__NEXT_DATA__" not in html:
+            raise LcscApiError("立创商城中文站搜索页不可用")
+        match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+        if not match:
+            raise LcscApiError("立创商城中文站搜索数据解析失败")
+        data = json.loads(match.group(1))
+        page_props = ((data.get("props") or {}).get("pageProps") or {})
+        so_data = page_props.get("soData") or {}
+        search_result = so_data.get("searchResult") or {}
+        records = search_result.get("productRecordList") or []
+        results: list[dict[str, Any]] = []
+        for rec in records:
+            pv = rec.get("productVO") or {}
+            lcsc = str(pv.get("productCode") or "").strip()
+            if not lcsc:
+                continue
+            component_id = str(pv.get("productId") or "")
+            prices = pv.get("productPriceList") or []
+            price = prices[0].get("productPrice") if prices else None
+            currency = "CNY"
+            if price is None:
+                usd_prices = pv.get("productHkDollerPriceList") or []
+                if usd_prices:
+                    price = usd_prices[0].get("productPrice")
+                    currency = "USD"
+            image = pv.get("bigImageUrl") or pv.get("breviaryImageUrl") or ""
+            thumb = pv.get("breviaryImageUrl") or image
+            results.append({
+                "lcsc": lcsc,
+                "component_id": component_id,
+                "name": pv.get("productName") or pv.get("productModel") or "",
+                "model": pv.get("productModel") or "",
+                "brand": pv.get("productGradePlateName") or "",
+                "package": pv.get("encapsulationModel") or "",
+                "category": pv.get("productType") or "",
+                "stock": (rec.get("totalStockNumber") or pv.get("stockNumber")
+                          or pv.get("validStockNumber") or 0),
+                "type": "",
+                "price": price,
+                "price_currency": currency,
+                "description": pv.get("remark") or "",
+                "url": f"https://item.szlcsc.com/{component_id}.html" if component_id else "",
+                "datasheet": "",
+                "attributes": [],
+                "image_url": image,
+                "thumb_url": thumb,
+            })
+        pagination = page_props.get("paginationInfo") or {}
+        total = int(pagination.get("total") or search_result.get("totalCount") or len(results))
+        return {"total": total, "results": results}
+
     def _search_lcsc_raw(
         self, keyword: str, page: int, page_size: int
     ) -> dict[str, Any]:
@@ -284,6 +352,8 @@ class LcscApi:
                 "type": "Basic"
                 if item.get("componentLibraryType") == "base" else "Extended",
                 "price": prices[0].get("productPrice") if prices else None,
+                # JLCPCB overseas API quotes in USD; never display it as CNY.
+                "price_currency": "USD",
                 "description": item.get("describe", ""),
                 "url": item.get("lcscGoodsUrl", ""),
                 "datasheet": item.get("dataManualUrl", ""),
@@ -300,21 +370,28 @@ class LcscApi:
         return {"total": int(page_info.get("total") or 0), "results": results}
 
     def search_lcsc(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[PartInfo], int]:
-        """Search 立创商城 (JLCPCB SMT catalog).  Returns (parts, total)."""
+        """Search 立创商城中文站（人民币）；失败时回退 JLCPCB 海外接口（美元）。"""
         kw = keyword.strip()
         if not kw:
             return [], 0
+        raw: dict[str, Any] | None = None
         try:
-            raw = self._search_lcsc_raw(kw, page, page_size)
-        except Exception:
-            self._throttle()
-            raw = self._api.search_jlcpcb_components(kw, page=page, page_size=page_size)
+            raw = self._search_szlcsc_raw(kw, page, page_size)
+        except Exception as exc:
+            logging.warning("SZLCSC search failed, falling back to JLCPCB API: %s", exc)
+        if raw is None or not raw.get("results"):
+            try:
+                raw = self._search_lcsc_raw(kw, page, page_size)
+            except Exception:
+                self._throttle()
+                raw = self._api.search_jlcpcb_components(kw, page=page, page_size=page_size)
         parts: list[PartInfo] = []
         for item in raw.get("results") or []:
             lcsc = str(item.get("lcsc") or "").strip()
             if not lcsc:
                 continue
             price = item.get("price")
+            symbol = "¥" if item.get("price_currency") == "CNY" else "$"
             parts.append(PartInfo(
                 lcsc=lcsc,
                 name=str(item.get("name") or ""),
@@ -323,7 +400,7 @@ class LcscApi:
                 package=str(item.get("package") or ""),
                 category=str(item.get("category") or ""),
                 stock=int(item.get("stock") or 0),
-                price=("¥" + str(price)) if price is not None else "",
+                price=(symbol + str(price)) if price is not None else "",
                 part_type=str(item.get("type") or ""),
                 datasheet=str(item.get("datasheet") or ""),
                 url=str(item.get("url") or ""),
@@ -403,7 +480,9 @@ class LcscApi:
             html = raw.decode("utf-8", "replace")
         except Exception:
             html = ""
-        self._page_html_cache[url] = html
+        # 不要把空响应（例如 WAF 挑战/超时）永久缓存，便于下次重试恢复
+        if html:
+            self._page_html_cache[url] = html
         return html
 
     def get_datasheet_url(self, part: PartInfo) -> str:

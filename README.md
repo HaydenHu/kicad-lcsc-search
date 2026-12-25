@@ -10,7 +10,7 @@
 
 ## 功能
 
-- **双搜索源**：立创商城（含库存、价格）与立创EDA器件库，顶部下拉切换
+- **双搜索源**：立创商城（默认走中国站接口，显示人民币价格与国内库存；不可用时回退海外接口并标注 `$`）与立创EDA器件库，顶部下拉切换
 - **四类预览**：实物照片、3D 模型、符号、封装同屏显示（田字布局，双击实物/3D 可放大占满预览区）
 - **IPC 交互放置**：选中元件点「放置到原理图 / PCB」，元件吸附到鼠标指针，在编辑器中单击放下（`R` 旋转，`Esc` 取消）
 - **保存本地库**：符号库 `.kicad_sym`、封装库 `.pretty/`、3D 模型 `.3dshapes/`，自动加入 KiCad 全局库表
@@ -25,7 +25,7 @@
 
 ### 方式一：插件管理器（推荐）
 
-1. 从 [Releases](https://github.com/HaydenHu/kicad-lcsc-search/releases/latest) 下载最新版 `kicad-lcsc-search-1.0.6-pcm.zip`
+1. 从 [Releases](https://github.com/HaydenHu/kicad-lcsc-search/releases/latest) 下载最新版 `kicad-lcsc-search-1.0.7-pcm.zip`
 2. KiCad → 工具 → 插件和内容管理器 → 从文件安装 → 选择该 zip
 3. **完全退出并重启 KiCad**（重要：首次安装或升级后，KiCad 需要重启才会加载插件写入的全局库表，否则放置时可能报 `symbol 'LCSC_KICAD:xxx' not found`）
 
