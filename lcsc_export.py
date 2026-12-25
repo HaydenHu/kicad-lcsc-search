@@ -233,7 +233,7 @@ def _project_file(session: Any) -> str:
         value = getattr(session, "project_path", "")
         if callable(value):
             value = value()
-        value = _safe_str(value)
+        value = _safe_str(value).rstrip("/\\")
         if value:
             return value
     except Exception:
@@ -257,7 +257,7 @@ def _project_file(session: Any) -> str:
         except Exception:
             pass
         try:
-            value = _safe_str(board.get_project().path)
+            value = _safe_str(board.get_project().path).rstrip("/\\")
             if value:
                 return value
         except Exception:
@@ -280,6 +280,21 @@ def _project_root(session: Any) -> str:
     return root if os.path.isdir(root) else ""
 
 
+def _project_name(session: Any, project_root: str = "") -> str:
+    """Project name used as the exported file prefix."""
+    path = _project_file(session)
+    name = ""
+    if path and not os.path.isdir(path):
+        name = os.path.splitext(os.path.basename(path))[0]
+    if not name and path:
+        name = os.path.basename(path.rstrip("/\\"))
+    if not name:
+        root = project_root or _project_root(session)
+        if root:
+            name = os.path.basename(root.rstrip("/\\"))
+    return name
+
+
 def default_output_dir(session: Any) -> str:
     """Default export folder: ``<project root>/JLC`` (created if missing)."""
     project_dir = _project_root(session)
@@ -298,8 +313,7 @@ def export_jlc_smt(session: Any, output_dir: str, prefix: str = "") -> ExportRes
     parts, skipped = collect_smt_parts(session)
     os.makedirs(output_dir, exist_ok=True)
     if not prefix:
-        project = _project_file(session)
-        prefix = os.path.splitext(os.path.basename(project))[0] if project else ""
+        prefix = _project_name(session, _project_root(session))
     prefix = prefix or "LCSC_PCB"
 
     result = ExportResult(
@@ -339,23 +353,55 @@ def _board_file(session: Any) -> str:
         board = session.get_board()
     except Exception:
         pass
-    candidates: list[str] = []
+    names: list[str] = []
     if board is not None:
-        try:
-            candidates.append(_safe_str(board.document.board_filename))
-        except Exception:
-            pass
-        try:
-            candidates.append(_safe_str(board.name))
-        except Exception:
-            pass
+        for getter in (
+            lambda: board.document.board_filename,
+            lambda: board.name,
+        ):
+            try:
+                value = _safe_str(getter())
+                if value:
+                    names.append(value)
+            except Exception:
+                pass
     try:
-        candidates.append(_safe_str(_project_file(session)))
+        value = _safe_str(_project_file(session))
+        if value:
+            names.append(value)
     except Exception:
         pass
+    root = _project_root(session)
+    candidates: list[str] = []
+    for path in names:
+        path = path.rstrip("/\\")
+        if not path:
+            continue
+        candidates.append(path)
+        if not os.path.isabs(path):
+            if root:
+                candidates.append(os.path.join(root, path))
+                candidates.append(os.path.join(root, os.path.basename(path)))
+    if root:
+        for path in names:
+            base = os.path.basename(path.rstrip("/\\"))
+            if base.lower().endswith(".kicad_pcb"):
+                candidates.append(os.path.join(root, base))
     for path in candidates:
         if path and path.lower().endswith(".kicad_pcb") and os.path.isfile(path):
             return path
+    # Last resort: if the project folder holds exactly one PCB, use it.
+    if root:
+        try:
+            found = sorted(
+                os.path.join(root, name) for name in os.listdir(root)
+                if name.lower().endswith(".kicad_pcb")
+                and os.path.isfile(os.path.join(root, name))
+            )
+            if len(found) == 1:
+                return found[0]
+        except Exception:
+            pass
     return ""
 
 
@@ -427,7 +473,7 @@ def export_gerbers(
     if not files:
         return "", gerber_dir, [], "no Gerber files were generated"
     if not prefix:
-        prefix = os.path.splitext(os.path.basename(board_path))[0]
+        prefix = os.path.splitext(os.path.basename(board_path))[0] or _project_name(session)
     zip_path = os.path.join(output_dir, f"{prefix}_gerber.zip")
     try:
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
