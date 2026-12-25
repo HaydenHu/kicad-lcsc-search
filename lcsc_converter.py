@@ -35,9 +35,10 @@ SYM_LIB_HEADER = (
     '\t(generator_version "11.0")\n'
     ')\n'
 )
-# Marks STEP files whose EasyEDA rotation/centring/offset have been baked in,
-# so the fast path knows an old (misaligned) STEP must be regenerated.
-STEP_BAKE_MARKER = "/* LCSC_KICAD_BAKED_1 */"
+# Marks STEP files whose EasyEDA rotation/centring/offset have been baked in
+# as a valid rigid transform.  Bump this when the bake rule changes so cached
+# STEP files from older versions are regenerated instead of reused.
+STEP_BAKE_MARKER = "/* LCSC_KICAD_BAKED_2 */"
 
 
 @dataclass
@@ -305,7 +306,11 @@ class LcscConverter:
             v = parse_vec(match.group("coords"))
             if v is None:
                 return match.group(0)
-            x, y, z = v
+            # Rotate *and* translate every geometric point so CARTESIAN_POINT
+            # stays consistent with the rotated DIRECTIONs used by AXIS2_PLACEMENT
+            # and surface definitions.  Rotating only DIRECTION produces an
+            # invalid BRep that can hang KiCad's 3D viewer / OpenCascade.
+            x, y, z = rot(v)
             return (
                 f"{match.group('head')}{x + ox:.9f}, {y + oy:.9f}, {z + oz:.9f}"
                 f"{match.group('tail')}"
@@ -316,6 +321,11 @@ class LcscConverter:
             if v is None:
                 return match.group(0)
             x, y, z = rot(v)
+            length = math.sqrt(x * x + y * y + z * z)
+            if length > 1e-12:
+                # STEP requires DIRECTION to be a unit vector; rounding to 9
+                # decimals can perturb its length slightly.
+                x, y, z = x / length, y / length, z / length
             return f"{match.group(1)}{x:.9f}, {y:.9f}, {z:.9f}{match.group(3)}"
 
         baked = point_re.sub(replace_point, text)

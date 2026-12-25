@@ -17,6 +17,7 @@ community-only parts).
 from __future__ import annotations
 
 import gzip
+import logging
 import json
 import os
 import re
