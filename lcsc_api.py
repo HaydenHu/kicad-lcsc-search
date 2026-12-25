@@ -146,7 +146,14 @@ class LcscApi:
         self._cad_cache: dict[str, dict[str, Any]] = {}
         self._svg_cache: dict[str, dict[str, str]] = {}
         self._3d_cache: dict[str, str | None] = {}
-        self._pad_cache: dict[str, tuple[list[PadGeometry], tuple[float, float, float]]] = {}
+        self._pad_cache: dict[
+            str,
+            tuple[
+                list[PadGeometry],
+                tuple[float, float, float],
+                tuple[float, float, float],
+            ],
+        ] = {}
         self._objs_svg_cache: dict[str, dict[str, str]] = {}
         self._page_image_cache: dict[str, str | None] = {}
         self._page_html_cache: dict[str, str] = {}
@@ -808,19 +815,28 @@ class LcscApi:
 
     def get_pad_geometry(
         self, part: PartInfo
-    ) -> tuple[list[PadGeometry], tuple[float, float, float]]:
-        """Return footprint pads (mm, canvas-origin relative) and the 3D model offset.
+    ) -> tuple[
+        list[PadGeometry],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]:
+        """Return footprint pads, 3D model offset and model rotation.
 
-        The offset uses the same EasyEDA ``c_origin - canvas_origin`` transform
-        as easyeda2kicad's ``generate_wrl_model``, so pads and the OBJ model
-        align in the 3D preview exactly as they do in KiCad's 3D viewer.
+        Pads are in mm relative to the EasyEDA canvas origin; each carries its
+        copper side: ``top`` (F.Cu), ``bottom`` (B.Cu) or ``both`` for plated
+        through-holes.  The offset uses the same EasyEDA
+        ``c_origin - canvas_origin`` transform as easyeda2kicad's
+        ``generate_wrl_model`` and the rotation carries EasyEDA's
+        ``c_rotation`` so pads and the OBJ model align in the 3D preview.
         """
         key = part.key
         if key in self._pad_cache:
             return self._pad_cache[key]
-        result: tuple[list[PadGeometry], tuple[float, float, float]] = (
-            [], (0.0, 0.0, 0.0)
-        )
+        result: tuple[
+            list[PadGeometry],
+            tuple[float, float, float],
+            tuple[float, float, float],
+        ] = ([], (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         try:
             cad = self.get_cad_data(part)
             data_str = cad["packageDetail"]["dataStr"]
@@ -832,6 +848,13 @@ class LcscApi:
                 ox, oy = float(head.get("x", 0) or 0), float(head.get("y", 0) or 0)
             fp = EasyedaFootprintImporter(easyeda_cp_cad_data=cad).get_footprint()
             scale = 0.254  # 1 EasyEDA canvas unit = 0.254 mm
+
+            def pad_side(p) -> str:
+                # EasyEDA layer ids: 1 = TopLayer, 2 = BottomLayer, 11 = MultiLayer
+                if p.hole_radius > 0 or p.layer_id not in (1, 2):
+                    return "both"
+                return "bottom" if p.layer_id == 2 else "top"
+
             pads = [
                 PadGeometry(
                     cx=p.center_x - ox * scale,
@@ -841,6 +864,7 @@ class LcscApi:
                     rotation=p.rotation,
                     shape=p.shape,
                     hole_radius=p.hole_radius,
+                    side=pad_side(p),
                 )
                 for p in fp.pads
             ]
@@ -854,7 +878,11 @@ class LcscApi:
                 (model.translation.x, model.translation.y, model.translation.z)
                 if model else (0.0, 0.0, 0.0)
             )
-            result = (pads, offset)
+            rotation = (
+                (model.rotation.x, model.rotation.y, model.rotation.z)
+                if model else (0.0, 0.0, 0.0)
+            )
+            result = (pads, offset, rotation)
         except Exception:
             pass
         self._pad_cache[key] = result

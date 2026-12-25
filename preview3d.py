@@ -41,10 +41,15 @@ class PadGeometry:
     rotation: float = 0.0
     shape: str = "RECT"
     hole_radius: float = 0.0
+    side: str = "top"  # "top" (F.Cu), "bottom" (B.Cu) or "both" (through-hole)
 
 # Copper pad colour (slightly warm gold, like KiCad's 3D viewer).
 PAD_COLOR = (0.86, 0.68, 0.28)
+BOTTOM_PAD_COLOR = (0.74, 0.58, 0.24)
 HOLE_COLOR = (0.14, 0.14, 0.16)
+# Standard 1.6 mm PCB: separates top and bottom copper planes so a pad is not
+# drawn on top of its opposite-side counterpart.
+BOARD_THICKNESS = 1.6
 
 
 def _fan_triangles(
@@ -59,8 +64,18 @@ def _fan_triangles(
     return out
 
 
-def _pad_triangles(pad: PadGeometry, z: float) -> list[Triangle]:
-    """Convert one pad into flat copper triangles (plus a dark drill hole)."""
+def _pad_triangles(
+    pad: PadGeometry,
+    z: float,
+    color: tuple[float, float, float] = PAD_COLOR,
+    hole_dir: float = 1.0,
+) -> list[Triangle]:
+    """Convert one pad into flat copper triangles (plus a dark drill hole).
+
+    *hole_dir* is +1 for a top-side pad (hole drawn just above the copper) and
+    -1 for a bottom-side pad (hole drawn just below the copper), so the exposed
+    side of a through-hole pad shows its drill opening from either viewpoint.
+    """
     w = max(0.05, float(pad.width))
     h = max(0.05, float(pad.height))
     shape = (pad.shape or "RECT").upper()
@@ -80,7 +95,7 @@ def _pad_triangles(pad: PadGeometry, z: float) -> list[Triangle]:
     else:
         pts = [xform(-w / 2, -h / 2), xform(w / 2, -h / 2),
                xform(w / 2, h / 2), xform(-w / 2, h / 2)]
-    tris = _fan_triangles(pts, z, PAD_COLOR)
+    tris = _fan_triangles(pts, z, color)
 
     hole = max(0.0, float(pad.hole_radius or 0.0))
     if hole > 0.02:
@@ -90,14 +105,34 @@ def _pad_triangles(pad: PadGeometry, z: float) -> list[Triangle]:
              pad.cy + r * math.sin(2 * math.pi * i / 10))
             for i in range(10)
         ]
-        tris.extend(_fan_triangles(hpts, z + 0.004, HOLE_COLOR))
+        tris.extend(_fan_triangles(hpts, z + 0.004 * hole_dir, HOLE_COLOR))
     return tris
+
+
+def _rotate_xyz(
+    x: float, y: float, z: float, rx: float, ry: float, rz: float
+) -> tuple[float, float, float]:
+    """Rotate a point by EasyEDA's model Euler angles (degrees, X→Y→Z)."""
+    if rx:
+        a = math.radians(rx)
+        c, s = math.cos(a), math.sin(a)
+        y, z = y * c - z * s, y * s + z * c
+    if ry:
+        a = math.radians(ry)
+        c, s = math.cos(a), math.sin(a)
+        x, z = x * c + z * s, -x * s + z * c
+    if rz:
+        a = math.radians(rz)
+        c, s = math.cos(a), math.sin(a)
+        x, y = x * c - y * s, x * s + y * c
+    return x, y, z
 
 
 def parse_easyeda_obj(
     text: str,
     pads: list[PadGeometry] | None = None,
     model_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    model_rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> list[Triangle]:
     """Parse EasyEDA / OBJ 3D text into normalised coloured triangles.
 
@@ -109,6 +144,10 @@ def parse_easyeda_obj(
     旧实现把两种情况混在一起，会把材质定义块之间的普通顶点误当成三角形，
     导致模型出现大量横穿的“破面”。这里先按标准索引解析，只有完全没有 ``f``
     行时才回退到旧式三角流。
+
+    坐标变换与 easyeda2kicad 的 WRL 导出保持一致：先按 ``c_rotation`` 旋转原始
+    OBJ，再以旋转后的包围盒居中 XY / 底面归零，叠加 ``c_origin - canvas_origin``
+    偏移；最后把 OBJ 的 Y-up 翻转成封装的 Y-down 坐标（与焊盘同一坐标系）。
     """
     if not text:
         return []
@@ -183,10 +222,17 @@ def parse_easyeda_obj(
     if not source and not pads:
         return []
 
+    # Apply EasyEDA's model rotation (c_rotation) to the raw OBJ before
+    # measuring its bounding box; models such as many USB-C receptacles carry
+    # z=90/180/270 and would otherwise sit rotated relative to the pads.
+    rx, ry, rz = (float(model_rotation[i] or 0.0) for i in range(3))
+    if rx or ry or rz:
+        vertices = [_rotate_xyz(v[0], v[1], v[2], rx, ry, rz) for v in vertices]
+
     # Match easyeda2kicad's generate_wrl_model(): centre the raw OBJ in XY,
-    # rest its bottom at z=0, then apply the EasyEDA placement offset.  This
-    # puts the OBJ and the footprint pads in the same millimetre coordinate
-    # space (origin = EasyEDA canvas origin) so they align exactly.
+    # rest its bottom at z=0, then apply the EasyEDA placement offset.  The
+    # OBJ frame is Y-up while the footprint canvas (and pads) are Y-down, so
+    # Y is negated when transforming into the pad frame.
     xs = [v[0] for v in vertices]
     ys = [v[1] for v in vertices]
     zs = [v[2] for v in vertices]
@@ -199,7 +245,7 @@ def parse_easyeda_obj(
         if i < 0 or i >= len(vertices):
             return None
         x, y, z = vertices[i]
-        return (x + off_x, y + off_y, z + off_z)
+        return (x + off_x, -(y + off_y), z + off_z)
 
     default = (0.78, 0.80, 0.84)
     world_tris: list[Triangle] = []
@@ -224,10 +270,17 @@ def parse_easyeda_obj(
             world_tris.append(Triangle((vs[0], vs[1], vs[2]), color or default))  # type: ignore[arg-type]
 
     if pads:
-        # Solder lands sit on the board surface (just below the component body).
-        pad_z = min(0.0, off_z) - 0.03
+        # Solder lands sit on the board surface (just below the component
+        # body).  Top-side pads use the upper copper plane; bottom-side and
+        # through-hole pads use the lower copper plane, BOARD_THICKNESS below.
+        top_z = min(0.0, off_z) - 0.03
+        bottom_z = top_z - BOARD_THICKNESS
         for pad in pads:
-            world_tris.extend(_pad_triangles(pad, pad_z))
+            side = (pad.side or "top").lower()
+            if side in ("top", "both"):
+                world_tris.extend(_pad_triangles(pad, top_z, PAD_COLOR, 1.0))
+            if side in ("bottom", "both"):
+                world_tris.extend(_pad_triangles(pad, bottom_z, BOTTOM_PAD_COLOR, -1.0))
 
     if not world_tris:
         return []
@@ -275,8 +328,11 @@ class Preview3DPanel(_PanelBase):
         obj_text: str,
         pads: list[PadGeometry] | None = None,
         model_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        model_rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> None:
-        self.triangles = parse_easyeda_obj(obj_text, pads, model_offset)
+        self.triangles = parse_easyeda_obj(
+            obj_text, pads, model_offset, model_rotation
+        )
         self.zoom = 1.0
         self.Refresh()
 
