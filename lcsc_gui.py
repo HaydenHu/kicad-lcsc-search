@@ -1192,20 +1192,29 @@ class LcscSearchFrame(wx.Frame):
 
         def work():
             obj = None
+            pads = []
+            offset = (0.0, 0.0, 0.0)
             err: Exception | None = None
             try:
                 obj = self.api.get_3d_model_obj(part)
             except Exception as exc:
                 err = exc
-            wx.CallAfter(self._3d_done, token, part, obj, err)
+            try:
+                pads, offset = self.api.get_pad_geometry(part)
+            except Exception:
+                pass
+            wx.CallAfter(self._3d_done, token, part, obj, pads, offset, err)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _3d_done(self, token: int, part: PartInfo, obj: str | None, err: Exception | None):
+    def _3d_done(
+        self, token: int, part: PartInfo, obj: str | None,
+        pads: list, offset: tuple[float, float, float], err: Exception | None,
+    ):
         if token != self._preview_token or self.selected is not part:
             return
         if obj:
-            self.model3d_view.set_model(obj)
+            self.model3d_view.set_model(obj, pads, offset)
         else:
             self.model3d_view.clear()
             note = "该元件暂无 3D 模型" if not err else f"3D 模型加载失败: {err}"

@@ -30,7 +30,75 @@ class Triangle:
     color: tuple[float, float, float]  # 0..1 RGB
 
 
-def parse_easyeda_obj(text: str) -> list[Triangle]:
+@dataclass
+class PadGeometry:
+    """One footprint pad in mm, relative to the EasyEDA canvas origin."""
+
+    cx: float
+    cy: float
+    width: float
+    height: float
+    rotation: float = 0.0
+    shape: str = "RECT"
+    hole_radius: float = 0.0
+
+# Copper pad colour (slightly warm gold, like KiCad's 3D viewer).
+PAD_COLOR = (0.86, 0.68, 0.28)
+HOLE_COLOR = (0.14, 0.14, 0.16)
+
+
+def _fan_triangles(
+    points: list[tuple[float, float]], z: float, color: tuple[float, float, float]
+) -> list[Triangle]:
+    """Triangulate a convex polygon lying in the XY plane at *z*."""
+    out: list[Triangle] = []
+    for i in range(1, len(points) - 1):
+        out.append(Triangle(((points[0][0], points[0][1], z),
+                             (points[i][0], points[i][1], z),
+                             (points[i + 1][0], points[i + 1][1], z)), color))
+    return out
+
+
+def _pad_triangles(pad: PadGeometry, z: float) -> list[Triangle]:
+    """Convert one pad into flat copper triangles (plus a dark drill hole)."""
+    w = max(0.05, float(pad.width))
+    h = max(0.05, float(pad.height))
+    shape = (pad.shape or "RECT").upper()
+    rot = math.radians(-float(pad.rotation or 0.0))
+    cr, sr = math.cos(rot), math.sin(rot)
+
+    def xform(dx: float, dy: float) -> tuple[float, float]:
+        return (pad.cx + dx * cr - dy * sr, pad.cy + dx * sr + dy * cr)
+
+    if shape in ("CIRCLE", "OVAL", "ELLIPSE"):
+        sides = 16 if shape == "CIRCLE" else 12
+        pts = [
+            xform(w / 2.0 * math.cos(2 * math.pi * i / sides),
+                  h / 2.0 * math.sin(2 * math.pi * i / sides))
+            for i in range(sides)
+        ]
+    else:
+        pts = [xform(-w / 2, -h / 2), xform(w / 2, -h / 2),
+               xform(w / 2, h / 2), xform(-w / 2, h / 2)]
+    tris = _fan_triangles(pts, z, PAD_COLOR)
+
+    hole = max(0.0, float(pad.hole_radius or 0.0))
+    if hole > 0.02:
+        r = min(hole, min(w, h) * 0.45)
+        hpts = [
+            (pad.cx + r * math.cos(2 * math.pi * i / 10),
+             pad.cy + r * math.sin(2 * math.pi * i / 10))
+            for i in range(10)
+        ]
+        tris.extend(_fan_triangles(hpts, z + 0.004, HOLE_COLOR))
+    return tris
+
+
+def parse_easyeda_obj(
+    text: str,
+    pads: list[PadGeometry] | None = None,
+    model_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> list[Triangle]:
     """Parse EasyEDA / OBJ 3D text into normalised coloured triangles.
 
     EasyEDA 导出的 OBJ 有两种写法，这里都支持：
@@ -112,44 +180,70 @@ def parse_easyeda_obj(text: str) -> list[Triangle]:
     # 有 f 行 -> 标准索引 OBJ；否则回退到每三条 v 一个三角形的旧格式
     indexed = bool(faces)
     source = faces if indexed else triple_faces
-    if not source:
+    if not source and not pads:
         return []
 
+    # Match easyeda2kicad's generate_wrl_model(): centre the raw OBJ in XY,
+    # rest its bottom at z=0, then apply the EasyEDA placement offset.  This
+    # puts the OBJ and the footprint pads in the same millimetre coordinate
+    # space (origin = EasyEDA canvas origin) so they align exactly.
     xs = [v[0] for v in vertices]
     ys = [v[1] for v in vertices]
     zs = [v[2] for v in vertices]
-    cx, cy, cz = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, (min(zs) + max(zs)) / 2
-    span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1e-6)
+    off_x = -(min(xs) + max(xs)) / 2.0 + model_offset[0]
+    off_y = -(min(ys) + max(ys)) / 2.0 + model_offset[1]
+    off_z = -min(zs) + model_offset[2]
 
-    def norm(idx: int) -> tuple[float, float, float] | None:
+    def world(idx: int) -> tuple[float, float, float] | None:
         i = idx - 1
         if i < 0 or i >= len(vertices):
             return None
         x, y, z = vertices[i]
-        return ((x - cx) / span, (y - cy) / span, (z - cz) / span)
+        return (x + off_x, y + off_y, z + off_z)
 
     default = (0.78, 0.80, 0.84)
-    triangles: list[Triangle] = []
+    world_tris: list[Triangle] = []
     if indexed:
         # source = [(idxs, usemtl_name), ...]
         for idxs, name in source:
-            vs = [norm(i) for i in idxs]
+            vs = [world(i) for i in idxs]
             if any(v is None for v in vs):
                 continue
             if len({tuple(v) for v in vs}) < 3:  # 跳过退化面
                 continue
             color = materials.get(name, default)
-            triangles.append(Triangle((vs[0], vs[1], vs[2]), color))  # type: ignore[arg-type]
+            world_tris.append(Triangle((vs[0], vs[1], vs[2]), color))  # type: ignore[arg-type]
     else:
         # source = [idxs, ...]，颜色来自紧随其后的材质块
         for idxs, color in zip(source, triple_colors):
-            vs = [norm(i) for i in idxs]
+            vs = [world(i) for i in idxs]
             if any(v is None for v in vs):
                 continue
             if len({tuple(v) for v in vs}) < 3:
                 continue
-            triangles.append(Triangle((vs[0], vs[1], vs[2]), color or default))  # type: ignore[arg-type]
-    return triangles
+            world_tris.append(Triangle((vs[0], vs[1], vs[2]), color or default))  # type: ignore[arg-type]
+
+    if pads:
+        # Solder lands sit on the board surface (just below the component body).
+        pad_z = min(0.0, off_z) - 0.03
+        for pad in pads:
+            world_tris.extend(_pad_triangles(pad, pad_z))
+
+    if not world_tris:
+        return []
+
+    # Normalise model + pads together to preserve their relative placement.
+    all_verts = [v for tri in world_tris for v in tri.verts]
+    nx = [v[0] for v in all_verts]
+    ny = [v[1] for v in all_verts]
+    nz = [v[2] for v in all_verts]
+    cx, cy, cz = (min(nx) + max(nx)) / 2, (min(ny) + max(ny)) / 2, (min(nz) + max(nz)) / 2
+    span = max(max(nx) - min(nx), max(ny) - min(ny), max(nz) - min(nz), 1e-6)
+
+    def norm(v: tuple[float, float, float]) -> tuple[float, float, float]:
+        return ((v[0] - cx) / span, (v[1] - cy) / span, (v[2] - cz) / span)
+
+    return [Triangle(tuple(norm(v) for v in tri.verts), tri.color) for tri in world_tris]  # type: ignore[arg-type]
 
 
 _PanelBase = wx.Panel if wx is not None else object  # type: ignore[attr-defined]
@@ -176,8 +270,13 @@ class Preview3DPanel(_PanelBase):
         self.Bind(wx.EVT_RIGHT_DOWN, self._on_reset)
         self.Bind(wx.EVT_SIZE, lambda _e: self.Refresh())
 
-    def set_model(self, obj_text: str) -> None:
-        self.triangles = parse_easyeda_obj(obj_text)
+    def set_model(
+        self,
+        obj_text: str,
+        pads: list[PadGeometry] | None = None,
+        model_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> None:
+        self.triangles = parse_easyeda_obj(obj_text, pads, model_offset)
         self.zoom = 1.0
         self.Refresh()
 

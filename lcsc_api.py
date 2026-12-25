@@ -29,11 +29,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from easyeda2kicad.easyeda.easyeda_api import EasyedaApi
-from easyeda2kicad.easyeda.easyeda_importer import Easyeda3dModelImporter
+from easyeda2kicad.easyeda.easyeda_importer import (
+    Easyeda3dModelImporter,
+    EasyedaFootprintImporter,
+)
 from easyeda2kicad.easyeda.easyeda_svg_renderer import (
     render_footprint_svg,
     render_symbol_svg,
 )
+
+from preview3d import PadGeometry
 
 SOURCE_LCSC = "lcsc"
 SOURCE_EASYEDA = "easyeda"
@@ -141,6 +146,7 @@ class LcscApi:
         self._cad_cache: dict[str, dict[str, Any]] = {}
         self._svg_cache: dict[str, dict[str, str]] = {}
         self._3d_cache: dict[str, str | None] = {}
+        self._pad_cache: dict[str, tuple[list[PadGeometry], tuple[float, float, float]]] = {}
         self._objs_svg_cache: dict[str, dict[str, str]] = {}
         self._page_image_cache: dict[str, str | None] = {}
         self._page_html_cache: dict[str, str] = {}
@@ -799,3 +805,57 @@ class LcscApi:
             pass
         self._3d_cache[key] = None
         return None
+
+    def get_pad_geometry(
+        self, part: PartInfo
+    ) -> tuple[list[PadGeometry], tuple[float, float, float]]:
+        """Return footprint pads (mm, canvas-origin relative) and the 3D model offset.
+
+        The offset uses the same EasyEDA ``c_origin - canvas_origin`` transform
+        as easyeda2kicad's ``generate_wrl_model``, so pads and the OBJ model
+        align in the 3D preview exactly as they do in KiCad's 3D viewer.
+        """
+        key = part.key
+        if key in self._pad_cache:
+            return self._pad_cache[key]
+        result: tuple[list[PadGeometry], tuple[float, float, float]] = (
+            [], (0.0, 0.0, 0.0)
+        )
+        try:
+            cad = self.get_cad_data(part)
+            data_str = cad["packageDetail"]["dataStr"]
+            canvas = data_str.get("canvas", "").split("~")
+            if len(canvas) > 17:
+                ox, oy = float(canvas[16] or 0), float(canvas[17] or 0)
+            else:
+                head = data_str.get("head", {})
+                ox, oy = float(head.get("x", 0) or 0), float(head.get("y", 0) or 0)
+            fp = EasyedaFootprintImporter(easyeda_cp_cad_data=cad).get_footprint()
+            scale = 0.254  # 1 EasyEDA canvas unit = 0.254 mm
+            pads = [
+                PadGeometry(
+                    cx=p.center_x - ox * scale,
+                    cy=p.center_y - oy * scale,
+                    width=p.width,
+                    height=p.height,
+                    rotation=p.rotation,
+                    shape=p.shape,
+                    hole_radius=p.hole_radius,
+                )
+                for p in fp.pads
+            ]
+            model = Easyeda3dModelImporter(
+                easyeda_cp_cad_data=cad,
+                download_raw_3d_model=False,
+                canvas_origin_x=ox,
+                canvas_origin_y=oy,
+            ).output
+            offset = (
+                (model.translation.x, model.translation.y, model.translation.z)
+                if model else (0.0, 0.0, 0.0)
+            )
+            result = (pads, offset)
+        except Exception:
+            pass
+        self._pad_cache[key] = result
+        return result
