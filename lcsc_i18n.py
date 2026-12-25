@@ -18,7 +18,7 @@ import locale
 import os
 import sys
 
-PLUGIN_VERSION = "1.6.3"
+PLUGIN_VERSION = "1.7.0"
 
 LANG_AUTO = "auto"
 LANG_ZH = "zh_CN"
@@ -338,6 +338,9 @@ _EN: dict[str, str] = {
     "选择生产文件输出目录": "Choose output folder for production files",
     "当前 PCB 没有可导出的元件。": "No footprints found on the current PCB.",
     "导出失败: {err}": "Export failed: {err}",
+    "Gerber 与钻孔文件（{n} 个）: {path}": "Gerber & drill files ({n}): {path}",
+    "Gerber 导出失败: {err}": "Gerber export failed: {err}",
+    "立创 SMT 生产文件": "JLC SMT Production Files",
     "已导出立创 SMT 生产文件:\n{files}\n\n元件: {n} 个（BOM {bom} 行，跳过 {skip} 个不贴装）": "Exported JLC SMT production files:\n{files}\n\nFootprints: {n} (BOM rows: {bom}, skipped: {skip})",
     "其中 {missing} 个元件缺少立创编号（嘉立创元件编号列留空，需在下单前补齐）。\n位号: {refs}": "{missing} footprint(s) have no LCSC number (the part-number column is blank; fill them in before ordering).\nReferences: {refs}",
     "BOM 与坐标文件已按嘉立创 SMT 规范生成，可直接上传下单；若 DFM 预览提示方向镜像，可在下单页面调整 X/Y 镜像。": "BOM and CPL follow the JLC SMT specification and can be uploaded directly; if the DFM preview shows mirrored placement, adjust the X/Y mirror in the order page.",

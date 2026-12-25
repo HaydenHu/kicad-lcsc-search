@@ -1941,6 +1941,22 @@ class LcscSearchFrame(wx.Frame):
             msg += "\n\n" + T(
                 "其中 {missing} 个元件缺少立创编号（嘉立创元件编号列留空，需在下单前补齐）。\n位号: {refs}"
             ).format(missing=len(result.missing_lcsc), refs=refs)
+        # PCB fabrication files: Gerber + Excellon drill, plus a zip for upload.
+        try:
+            from lcsc_export import export_gerbers
+            gerber_prefix = os.path.splitext(os.path.basename(result.bom_path))[0]
+            if gerber_prefix.endswith("_BOM"):
+                gerber_prefix = gerber_prefix[:-4]
+            gz, gdir, gfiles, gerr = export_gerbers(
+                self.session, target, kicad_cli=getattr(self, "kicad_cli", ""),
+                prefix=gerber_prefix,
+            )
+        except Exception as exc:
+            gz, gdir, gfiles, gerr = "", "", [], str(exc)
+        if gz:
+            msg += "\n\n" + T("Gerber 与钻孔文件（{n} 个）: {path}").format(n=len(gfiles), path=gz)
+        elif gerr:
+            msg += "\n\n" + T("Gerber 导出失败: {err}").format(err=gerr)
         msg += "\n\n" + T(
             "BOM 与坐标文件已按嘉立创 SMT 规范生成，可直接上传下单；若 DFM 预览提示方向镜像，可在下单页面调整 X/Y 镜像。"
         )

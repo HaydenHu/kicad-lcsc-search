@@ -14,6 +14,9 @@ from __future__ import annotations
 import csv
 import os
 import re
+import shutil
+import subprocess
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,6 +69,10 @@ class ExportResult:
     missing_lcsc: list[str] = field(default_factory=list)
     bom_rows: int = 0
     skipped: int = 0
+    gerber_zip: str = ""
+    gerber_dir: str = ""
+    gerber_files: list[str] = field(default_factory=list)
+    gerber_error: str = ""
 
 
 def _safe_str(value: Any) -> str:
@@ -324,3 +331,108 @@ def export_jlc_smt(session: Any, output_dir: str, prefix: str = "") -> ExportRes
     _write_csv(result.cpl_path, CPL_HEADER, cpl_rows)
     result.bom_rows = len(bom_rows)
     return result
+
+def _board_file(session: Any) -> str:
+    """Absolute path of the PCB file currently open in KiCad."""
+    board = None
+    try:
+        board = session.get_board()
+    except Exception:
+        pass
+    candidates: list[str] = []
+    if board is not None:
+        try:
+            candidates.append(_safe_str(board.document.board_filename))
+        except Exception:
+            pass
+        try:
+            candidates.append(_safe_str(board.name))
+        except Exception:
+            pass
+    try:
+        candidates.append(_safe_str(_project_file(session)))
+    except Exception:
+        pass
+    for path in candidates:
+        if path and path.lower().endswith(".kicad_pcb") and os.path.isfile(path):
+            return path
+    return ""
+
+
+def _find_kicad_cli(session: Any, provided: str = "") -> str:
+    for path in (provided, shutil.which("kicad-cli") or ""):
+        if path and os.path.isfile(path):
+            return path
+    try:
+        path = _safe_str(session.kicad.get_kicad_binary_path("kicad-cli"))
+        if path and os.path.isfile(path):
+            return path
+    except Exception:
+        pass
+    return ""
+
+
+def export_gerbers(
+    session: Any,
+    output_dir: str,
+    kicad_cli: str = "",
+    prefix: str = "",
+) -> tuple[str, str, list[str], str]:
+    """Plot Gerber + Excellon drill files and zip them for PCB fabrication.
+
+    Returns ``(zip_path, gerber_dir, files, error)``.
+    """
+    board_path = _board_file(session)
+    if not board_path:
+        return "", "", [], "board file is not saved"
+    cli = _find_kicad_cli(session, kicad_cli)
+    if not cli:
+        return "", "", [], "kicad-cli not found"
+    os.makedirs(output_dir, exist_ok=True)
+    gerber_dir = os.path.join(output_dir, "gerber")
+    os.makedirs(gerber_dir, exist_ok=True)
+    for name in os.listdir(gerber_dir):
+        full = os.path.join(gerber_dir, name)
+        try:
+            if os.path.isfile(full):
+                os.remove(full)
+        except Exception:
+            pass
+    run_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    commands = [
+        [cli, "pcb", "export", "gerbers", "-o", gerber_dir, board_path],
+        [
+            cli, "pcb", "export", "drill", "-o", gerber_dir,
+            "--format", "excellon", "--drill-origin", "absolute",
+            "--excellon-units", "mm", board_path,
+        ],
+    ]
+    for cmd in commands:
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=180, **run_kwargs,
+            )
+        except Exception as exc:
+            return "", gerber_dir, [], str(exc)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:300]
+            return "", gerber_dir, [], detail or f"kicad-cli exited {proc.returncode}"
+    files = sorted(
+        name for name in os.listdir(gerber_dir)
+        if os.path.isfile(os.path.join(gerber_dir, name))
+    )
+    if not files:
+        return "", gerber_dir, [], "no Gerber files were generated"
+    if not prefix:
+        prefix = os.path.splitext(os.path.basename(board_path))[0]
+    zip_path = os.path.join(output_dir, f"{prefix}_gerber.zip")
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for name in files:
+                zf.write(os.path.join(gerber_dir, name), name)
+    except Exception as exc:
+        return "", gerber_dir, files, str(exc)
+    return zip_path, gerber_dir, files, ""
