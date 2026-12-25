@@ -8,6 +8,7 @@ Uses the well-tested ``easyeda2kicad`` conversion core to produce:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -34,6 +35,9 @@ SYM_LIB_HEADER = (
     '\t(generator_version "11.0")\n'
     ')\n'
 )
+# Marks STEP files whose EasyEDA rotation/centring/offset have been baked in,
+# so the fast path knows an old (misaligned) STEP must be regenerated.
+STEP_BAKE_MARKER = "/* LCSC_KICAD_BAKED_1 */"
 
 
 @dataclass
@@ -202,13 +206,48 @@ class LcscConverter:
         return os.path.join(self.model3d_dir, f"{name}.{ext}")
 
     @staticmethod
-    def _bake_step_translation(step: bytes, translation: Any) -> bytes:
-        """Bake model centering + EasyEDA offset into STEP CARTESIAN_POINTs.
+    def _rotate_xyz(
+        x: float, y: float, z: float, rx: float, ry: float, rz: float
+    ) -> tuple[float, float, float]:
+        """Rotate by EasyEDA's ``c_rotation`` Euler angles (degrees, X→Y→Z)."""
+        if rx:
+            a = math.radians(rx)
+            c, s = math.cos(a), math.sin(a)
+            y, z = y * c - z * s, y * s + z * c
+        if ry:
+            a = math.radians(ry)
+            c, s = math.cos(a), math.sin(a)
+            x, z = x * c + z * s, -x * s + z * c
+        if rz:
+            a = math.radians(rz)
+            c, s = math.cos(a), math.sin(a)
+            x, y = x * c - y * s, x * s + y * c
+        return x, y, z
 
-        Unlike WRL, KiCad does not apply the footprint's 3D ``offset`` when the
-        model is a STEP file.  Without this the model appears far away (often
-        at the top-left of the board).  We reuse the same centering rule as
-        easyeda2kicad's WRL exporter, then keep the footprint offset at zero.
+    @staticmethod
+    def _step_is_baked(path: str) -> bool:
+        try:
+            with open(path, "r", encoding="latin-1") as fh:
+                return STEP_BAKE_MARKER in fh.read()
+        except OSError:
+            return False
+
+    @classmethod
+    def _bake_step_transform(
+        cls, step: bytes, translation: Any, rotation: Any = None
+    ) -> bytes:
+        """Bake EasyEDA rotation + centring + offset into STEP geometry.
+
+        KiCad ignores the footprint's 3D ``offset`` for STEP models and does
+        not reliably apply ``rotate`` to them, so placement must be baked into
+        the STEP itself.  To match the 3D preview (and EasyEDA's 2D outline):
+
+          1. Apply ``c_rotation`` to all CARTESIAN_POINTs *and* DIRECTIONs
+             (a proper rigid rotation, so the BRep stays valid).
+          2. Centre XY / rest Z=0 using the actual solid vertices referenced
+             by VERTEX_POINTs — not every CARTESIAN_POINT, which also holds
+             placement origins far outside the model.
+          3. Add ``c_origin - canvas_origin`` translation from EasyEDA.
         """
         if not step:
             return step
@@ -216,50 +255,77 @@ class LcscConverter:
             text = step.decode("latin-1")
         except UnicodeDecodeError:
             return step
-
-        point_re = re.compile(
-            r"(CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\()([^)]*)(\))"
-        )
-        parsed: list[tuple[re.Match[str], float, float, float]] = []
-        for match in point_re.finditer(text):
-            nums = [n.strip() for n in match.group(2).split(",")]
-            if len(nums) < 3:
-                continue
-            try:
-                x, y, z = float(nums[0]), float(nums[1]), float(nums[2])
-            except ValueError:
-                continue
-            parsed.append((match, x, y, z))
-        if not parsed:
+        if STEP_BAKE_MARKER in text:
             return step
 
-        xs = [p[1] for p in parsed]
-        ys = [p[2] for p in parsed]
-        zs = [p[3] for p in parsed]
+        point_re = re.compile(
+            r"(?P<head>#(?P<id>\d+)\s*=\s*CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\()"
+            r"(?P<coords>[^)]*)(?P<tail>\))"
+        )
+        dir_re = re.compile(
+            r"(#\d+\s*=\s*DIRECTION\s*\(\s*'[^']*'\s*,\s*\()([^)]*)(\))"
+        )
+        rx = float(getattr(rotation, "x", 0) or 0)
+        ry = float(getattr(rotation, "y", 0) or 0)
+        rz = float(getattr(rotation, "z", 0) or 0)
+        has_rot = bool(rx or ry or rz)
+
+        def parse_vec(raw: str) -> tuple[float, float, float] | None:
+            nums = [n.strip() for n in raw.split(",")]
+            if len(nums) < 3:
+                return None
+            try:
+                return float(nums[0]), float(nums[1]), float(nums[2])
+            except ValueError:
+                return None
+
+        def rot(v: tuple[float, float, float]) -> tuple[float, float, float]:
+            return cls._rotate_xyz(v[0], v[1], v[2], rx, ry, rz) if has_rot else v
+
+        pts: dict[str, tuple[float, float, float]] = {}
+        for match in point_re.finditer(text):
+            v = parse_vec(match.group("coords"))
+            if v is not None:
+                pts[match.group("id")] = rot(v)
+        if not pts:
+            return step
+
+        vertex_ids = re.findall(
+            r"VERTEX_POINT\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*\)", text
+        )
+        verts = [pts[k] for k in vertex_ids if k in pts] or list(pts.values())
+        xs = [p[0] for p in verts]
+        ys = [p[1] for p in verts]
+        zs = [p[2] for p in verts]
         ox = -(min(xs) + max(xs)) / 2.0 + float(getattr(translation, "x", 0) or 0)
         oy = -(min(ys) + max(ys)) / 2.0 + float(getattr(translation, "y", 0) or 0)
         oz = -min(zs) + float(getattr(translation, "z", 0) or 0)
 
-        def replace(match: re.Match[str]) -> str:
-            nums = [n.strip() for n in match.group(2).split(",")]
-            if len(nums) < 3:
+        def replace_point(match: re.Match[str]) -> str:
+            v = parse_vec(match.group("coords"))
+            if v is None:
                 return match.group(0)
-            try:
-                x, y, z = float(nums[0]), float(nums[1]), float(nums[2])
-            except ValueError:
-                return match.group(0)
+            x, y, z = v
             return (
-                f"{match.group(1)}{x + ox:.9f}, {y + oy:.9f}, {z + oz:.9f}"
-                f"{match.group(3)}"
+                f"{match.group('head')}{x + ox:.9f}, {y + oy:.9f}, {z + oz:.9f}"
+                f"{match.group('tail')}"
             )
 
-        baked = point_re.sub(replace, text)
-        if abs(ox) < 1e-9 and abs(oy) < 1e-9 and abs(oz) < 1e-9:
-            return step
+        def replace_dir(match: re.Match[str]) -> str:
+            v = parse_vec(match.group(2))
+            if v is None:
+                return match.group(0)
+            x, y, z = rot(v)
+            return f"{match.group(1)}{x:.9f}, {y:.9f}, {z:.9f}{match.group(3)}"
+
+        baked = point_re.sub(replace_point, text)
+        if has_rot:
+            baked = dir_re.sub(replace_dir, baked)
+        baked = baked.replace("DATA;", "DATA;\n" + STEP_BAKE_MARKER, 1)
         return baked.encode("latin-1")
 
     def _patch_footprint_to_step(self, fp_path: str, model_name: str) -> None:
-        """Upgrade an already-generated footprint from .wrl to .step reference."""
+        """Point a footprint at the baked STEP with zero offset/rotation."""
         step_path = self._model_file(model_name, "step")
         if not os.path.isfile(step_path) or not os.path.isfile(fp_path):
             return
@@ -271,9 +337,14 @@ class LcscConverter:
                 r"\1step\2",
                 text,
             )
-            # The STEP coordinates already contain the placement offset.
+            # Rotation and placement are already baked into the STEP geometry.
             new_text = re.sub(
                 r'(\(model\s+"[^"]+"\s*\n\s*\(offset\s*(?:\n\s*)?\(xyz\s+)[^)]+(\))',
+                r"\g<1>0 0 0\2",
+                new_text,
+            )
+            new_text = re.sub(
+                r'(\(rotate\s*(?:\n\s*)?\(xyz\s+)[^)]+(\))',
                 r"\g<1>0 0 0\2",
                 new_text,
             )
@@ -323,10 +394,11 @@ class LcscConverter:
                     fp_name = ""
             sym_ok = (not symbol) or (bool(sym_name) and self._symbol_in_lib(sym_name))
             fp_ok = (not footprint) or (bool(fp_name) and self._footprint_exists(fp_name))
+            step_path = self._model_file(model_name, "step") if model_name else ""
             model_ok = (
                 not model3d
                 or not model_name
-                or os.path.isfile(self._model_file(model_name, "step"))
+                or (os.path.isfile(step_path) and self._step_is_baked(step_path))
             )
             if sym_ok and fp_ok and model_ok:
                 res.symbol_name = sym_name
@@ -383,8 +455,10 @@ class LcscConverter:
                     if os.path.isfile(step_file):
                         with open(step_file, "rb") as fh:
                             step_bytes = fh.read()
-                        step_bytes = self._bake_step_translation(
-                            step_bytes, getattr(ee_model, "translation", None)
+                        step_bytes = self._bake_step_transform(
+                            step_bytes,
+                            getattr(ee_model, "translation", None),
+                            getattr(ee_model, "rotation", None),
                         )
                         with open(step_file, "wb") as fh:
                             fh.write(step_bytes)
