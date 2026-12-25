@@ -584,7 +584,8 @@ class LcscSearchFrame(wx.Frame):
         primary = wx.BoxSizer(wx.HORIZONTAL)
         self.place_sch_btn = wx.Button(right_pane, label=T("放置到原理图"), size=(-1, BTN_H))
         self.place_pcb_btn = wx.Button(right_pane, label=T("放置到 PCB"), size=(-1, BTN_H))
-        for btn in (self.place_sch_btn, self.place_pcb_btn):
+        self.export_btn = wx.Button(right_pane, label=T("导出生产文件"), size=(-1, BTN_H))
+        for btn in (self.place_sch_btn, self.place_pcb_btn, self.export_btn):
             btn.SetBackgroundColour(UI_ACCENT)
             btn.SetForegroundColour(wx.Colour(255, 255, 255))
             btn.SetFont(wx.Font(11, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
@@ -798,6 +799,7 @@ class LcscSearchFrame(wx.Frame):
         self.save_all_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_save("all"))
         self.open_url_btn.Bind(wx.EVT_BUTTON, self._on_open_url)
         self.datasheet_btn.Bind(wx.EVT_BUTTON, self._on_open_datasheet)
+        self.export_btn.Bind(wx.EVT_BUTTON, self._on_export_production)
         self.Bind(wx.EVT_CLOSE, self._on_close)
 
     # ------------------------------------------------------------------
@@ -907,6 +909,11 @@ class LcscSearchFrame(wx.Frame):
         self.save_all_btn.Enable(enabled)
         self.open_url_btn.Enable(has_selection)
         self.datasheet_btn.Enable(has_selection)
+        self.export_btn.Enable(not self._busy and self.session.is_open(CTX_PCB))
+        self.export_btn.SetToolTip(
+            T("导出立创 SMT 生产文件（BOM + 坐标文件）")
+            if self.session.is_open(CTX_PCB) else T("请先在 KiCad 中打开 PCB 编辑器")
+        )
         self.datasheet_btn.SetToolTip(
             T("打开所选元件的数据手册（PDF）；无直链时从立创商城商品页查找")
         )
@@ -1887,6 +1894,64 @@ class LcscSearchFrame(wx.Frame):
         self._status(note)
         if self.selected is not None:
             self._show_info(self.selected, note)
+
+    def _on_export_production(self, _event):
+        """Export JLC / LCSC SMT BOM + CPL for the currently open PCB."""
+        if not self.session.is_open(CTX_PCB):
+            wx.MessageBox(
+                T("请先在 KiCad 中打开 PCB 编辑器"), caption("提示"),
+                wx.OK | wx.ICON_INFORMATION,
+            )
+            return
+        default_dir = ""
+        try:
+            project = self.session.project_path()
+            if project:
+                default_dir = os.path.dirname(project)
+        except Exception:
+            pass
+        if not default_dir or not os.path.isdir(default_dir):
+            default_dir = os.path.expanduser("~")
+        with wx.DirDialog(
+            self, T("选择生产文件输出目录"), defaultPath=default_dir,
+            style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            target = dlg.GetPath()
+        try:
+            from lcsc_export import export_jlc_smt
+            result = export_jlc_smt(self.session, target)
+        except Exception as exc:
+            wx.MessageBox(
+                T("导出失败: {err}").format(err=exc), caption("提示"),
+                wx.OK | wx.ICON_ERROR,
+            )
+            return
+        if not result.parts:
+            wx.MessageBox(
+                T("当前 PCB 没有可导出的元件。"), caption("提示"),
+                wx.OK | wx.ICON_INFORMATION,
+            )
+            return
+        msg = T("已导出立创 SMT 生产文件:\n{files}\n\n元件: {n} 个（BOM {bom} 行，跳过 {skip} 个不贴装）").format(
+            files=f"{result.bom_path}\n{result.cpl_path}",
+            n=len(result.parts),
+            bom=result.bom_rows,
+            skip=result.skipped,
+        )
+        if result.missing_lcsc:
+            refs = ", ".join(result.missing_lcsc[:20])
+            if len(result.missing_lcsc) > 20:
+                refs += " ..."
+            msg += "\n\n" + T(
+                "其中 {missing} 个元件缺少立创编号（嘉立创元件编号列留空，需在下单前补齐）。\n位号: {refs}"
+            ).format(missing=len(result.missing_lcsc), refs=refs)
+        msg += "\n\n" + T(
+            "BOM 与坐标文件已按嘉立创 SMT 规范生成，可直接上传下单；若 DFM 预览提示方向镜像，可在下单页面调整 X/Y 镜像。"
+        )
+        wx.MessageBox(msg, caption("提示"), wx.OK | wx.ICON_INFORMATION)
+        self._status(T("已导出立创 SMT 生产文件（BOM + 坐标文件）"))
 
     def _reopen_for_language(self):
         """Rebuild the frame after a language change so every label refreshes."""

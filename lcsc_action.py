@@ -294,7 +294,7 @@ def _deps_from_kipy_error(exc: Exception) -> list[str]:
 # lowest-level modules first, so higher ones bind to the refreshed classes.
 _PLUGIN_MODULES = (
     "lcsc_i18n", "lcsc_api", "preview3d", "photo_preview", "svg_preview",
-    "cursor_attach", "lcsc_converter", "lcsc_ipc", "lcsc_gui",
+    "cursor_attach", "lcsc_converter", "lcsc_ipc", "lcsc_export", "lcsc_gui",
 )
 
 
