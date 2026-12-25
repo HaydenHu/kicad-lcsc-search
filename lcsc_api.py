@@ -917,6 +917,20 @@ class LcscApi:
                     return "both"
                 return "bottom" if p.layer_id == 2 else "top"
 
+            def slot_vector(p) -> tuple[float, float]:
+                """Vector between the two semicircle centres of an oval drill."""
+                if p.hole_length <= 0:
+                    return (0.0, 0.0)
+                for field in (p.slot_outline, p.points):
+                    vals = str(field or "").split()
+                    if len(vals) == 4:
+                        try:
+                            x1, y1, x2, y2 = (float(v) for v in vals)
+                            return ((x2 - x1) * scale, (y2 - y1) * scale)
+                        except ValueError:
+                            continue
+                return (0.0, 0.0)
+
             pads = [
                 PadGeometry(
                     cx=p.center_x - ox * scale,
@@ -926,6 +940,8 @@ class LcscApi:
                     rotation=p.rotation,
                     shape=p.shape,
                     hole_radius=p.hole_radius,
+                    hole_length=p.hole_length,
+                    hole_slot=slot_vector(p),
                     side=pad_side(p),
                 )
                 for p in fp.pads

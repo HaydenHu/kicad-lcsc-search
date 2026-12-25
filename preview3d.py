@@ -43,6 +43,8 @@ class PadGeometry:
     rotation: float = 0.0
     shape: str = "RECT"
     hole_radius: float = 0.0
+    hole_length: float = 0.0  # full slot length of an oval drill (mm); 0 for round
+    hole_slot: tuple[float, float] = (0.0, 0.0)  # slot centreline vector (mm, pad XY)
     side: str = "top"  # "top" (F.Cu), "bottom" (B.Cu) or "both" (through-hole)
 
 # Copper pad colour (slightly warm gold, like KiCad's 3D viewer).
@@ -91,15 +93,99 @@ def _pad_outer_points(pad: PadGeometry, segments: int) -> list[tuple[float, floa
             rx = (w / 2.0) / abs(ct) if abs(ct) > 1e-9 else float("inf")
             ry = (h / 2.0) / abs(st) if abs(st) > 1e-9 else float("inf")
             r = min(rx, ry)
-        pts.append(xform(r * ct, r * st))
+        px, py = xform(r * ct, r * st)
+        pts.append((px, py))
+    # Order by world angle so points pair cleanly with _hole_points() even
+    # when the pad is rotated (otherwise annular quads twist across the hole).
+    pts.sort(key=lambda p: math.atan2(p[1] - pad.cy, p[0] - pad.cx))
     return pts
 
 
+def _capsule_radius(
+    ct: float, st: float, r: float, hx: float, hy: float
+) -> float:
+    """Distance from the origin to a capsule boundary along ray (ct, st).
+
+    The capsule is the Minkowski sum of the segment ``[-half_vector, +half_vector]``
+    and a disk of radius *r*: a round hole when ``half_vector = (0, 0)``, and an
+    oval / elongated slot otherwise.  Both ends are semicircles of radius *r*.
+    """
+    h = math.hypot(hx, hy)
+    if h <= 1e-9:
+        return r
+    ax, ay = hx / h, hy / h
+    cos_a = abs(ct * ax + st * ay)
+    sin_a = abs(ct * (-ay) + st * ax)
+    # r/sin_a = distance to the straight side; h*cos_a + sqrt(...) to a round end.
+    # The two branches meet where h*sin_a == r*cos_a.
+    if h * sin_a >= r * cos_a:
+        return r / sin_a if sin_a > 1e-9 else h + r
+    return h * cos_a + math.sqrt(max(0.0, r * r - (h * sin_a) ** 2))
+
+
+def _hole_profile(pad: PadGeometry) -> tuple[float, tuple[float, float]]:
+    """Return ``(radius, half_slot_vector)`` of the actual drill in *pad* XY.
+
+    EasyEDA encodes an oval plated slot with ``hole_radius`` (half the drill
+    width), ``hole_length`` (full tip-to-tip length) and ``slot_outline`` /
+    ``points`` (the two semicircle centres in canvas coordinates, already
+    rotated with the pad).  The half-slot vector is derived from that exact
+    centreline when available, otherwise from the pad's long axis.
+    """
+    r = max(0.0, float(pad.hole_radius or 0.0))
+    if r <= 0.02:
+        return 0.0, (0.0, 0.0)
+
+    sx, sy = float(pad.hole_slot[0] or 0.0), float(pad.hole_slot[1] or 0.0)
+    slot_len = math.hypot(sx, sy)
+    if slot_len > 1e-6:
+        hx, hy = sx / 2.0, sy / 2.0
+    elif float(pad.hole_length or 0.0) > 2.0 * r + 1e-6:
+        span = float(pad.hole_length) - 2.0 * r
+        ang = math.radians(-float(pad.rotation or 0.0))
+        ax, ay = (
+            (math.cos(ang), math.sin(ang))
+            if pad.width >= pad.height
+            else (-math.sin(ang), math.cos(ang))
+        )
+        hx, hy = ax * span / 2.0, ay * span / 2.0
+    else:
+        hx, hy = 0.0, 0.0
+
+    # Safety net for malformed data: keep the drill inside the copper land so
+    # the annular pad and the barrel wall never fold over themselves.
+    n = HOLE_SEGMENTS
+    outer = _pad_outer_points(pad, n)
+    scale = 1.0
+    for i in range(n):
+        ang = 2.0 * math.pi * i / n
+        ct, st = math.cos(ang), math.sin(ang)
+        r_out = math.hypot(outer[i][0] - pad.cx, outer[i][1] - pad.cy)
+        r_in = _capsule_radius(ct, st, r, hx, hy)
+        if r_in > 0.96 * r_out:
+            scale = min(scale, 0.96 * r_out / r_in)
+    if scale < 1.0:
+        r, hx, hy = r * scale, hx * scale, hy * scale
+    return r, (hx, hy)
+
+
 def _hole_radius(pad: PadGeometry) -> float:
-    hole = max(0.0, float(pad.hole_radius or 0.0))
-    if hole <= 0.02:
-        return 0.0
-    return min(hole, min(max(0.05, pad.width), max(0.05, pad.height)) * 0.45)
+    """Effective drill radius (compatibility helper)."""
+    return _hole_profile(pad)[0]
+
+
+def _hole_points(
+    pad: PadGeometry, segments: int
+) -> list[tuple[float, float]]:
+    """Points on the drill outline, paired by angle with :func:`_pad_outer_points`."""
+    r, (hx, hy) = _hole_profile(pad)
+    pts: list[tuple[float, float]] = []
+    for i in range(segments):
+        ang = 2.0 * math.pi * i / segments
+        ct, st = math.cos(ang), math.sin(ang)
+        d = _capsule_radius(ct, st, r, hx, hy)
+        pts.append((pad.cx + d * ct, pad.cy + d * st))
+    return pts
 
 
 def _pad_triangles(
@@ -109,9 +195,10 @@ def _pad_triangles(
 ) -> list[Triangle]:
     """Convert one pad into flat copper triangles at depth *z*.
 
-    Through-hole pads (``hole_radius > 0``) are rendered as an annular land:
-    the centre stays open so the plated barrel wall built by
-    :func:`_barrel_triangles` is visible through the hole from above and below.
+    Through-hole pads (``hole_radius > 0``) are rendered as an annular land
+    whose inner opening follows the real drill shape (round or oval slot), so
+    the plated barrel wall built by :func:`_barrel_triangles` is visible from
+    above and below.
     """
     w = max(0.05, float(pad.width))
     h = max(0.05, float(pad.height))
@@ -121,11 +208,7 @@ def _pad_triangles(
     if hole > 0.0:
         n = HOLE_SEGMENTS
         outer = _pad_outer_points(pad, n)
-        inner = [
-            (pad.cx + hole * math.cos(2 * math.pi * i / n),
-             pad.cy + hole * math.sin(2 * math.pi * i / n))
-            for i in range(n)
-        ]
+        inner = _hole_points(pad, n)
         tris: list[Triangle] = []
         for i in range(n):
             j = (i + 1) % n
@@ -164,21 +247,18 @@ def _barrel_triangles(
     z_bottom: float,
     color: tuple[float, float, float] = BARREL_COLOR,
 ) -> list[Triangle]:
-    """Build the plated copper cylinder lining a through-hole.
+    """Build the plated copper wall lining a through-hole.
 
-    The wall spans the full board thickness from the top copper plane to the
-    bottom copper plane along the drill radius, so the hole reads as a plated
-    barrel instead of a flat dark disc on each side.
+    The wall is extruded from the actual drill outline (round cylinder for a
+    round hole, stadium-shaped tube for an oval slot) across the full board
+    thickness, so it follows the real pad hole instead of a fixed circular
+    cylinder.  Its rim matches the inner opening of the top/bottom annular
+    lands produced by :func:`_pad_triangles`.
     """
-    hole = _hole_radius(pad)
-    if hole <= 0.0:
+    if _hole_radius(pad) <= 0.0:
         return []
-    n = HOLE_SEGMENTS
-    ring = [
-        (pad.cx + hole * math.cos(2 * math.pi * i / n),
-         pad.cy + hole * math.sin(2 * math.pi * i / n))
-        for i in range(n)
-    ]
+    ring = _hole_points(pad, HOLE_SEGMENTS)
+    n = len(ring)
     tris: list[Triangle] = []
     for i in range(n):
         j = (i + 1) % n
