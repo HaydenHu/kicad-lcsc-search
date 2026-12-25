@@ -1905,11 +1905,10 @@ class LcscSearchFrame(wx.Frame):
             return
         default_dir = ""
         try:
-            project = self.session.project_path()
-            if project:
-                default_dir = os.path.dirname(project)
+            from lcsc_export import default_output_dir
+            default_dir = default_output_dir(self.session)
         except Exception:
-            pass
+            default_dir = ""
         if not default_dir or not os.path.isdir(default_dir):
             default_dir = os.path.expanduser("~")
         with wx.DirDialog(

@@ -218,6 +218,25 @@ def _write_csv(path: str, header: list[str], rows: list[list[Any]]) -> None:
         writer.writerows(rows)
 
 
+def default_output_dir(session: Any) -> str:
+    """Default export folder: ``<project root>/JLC`` (created if missing)."""
+    project_dir = ""
+    try:
+        project = _safe_str(session.project_path())
+        if project:
+            project_dir = os.path.dirname(project)
+    except Exception:
+        pass
+    if not project_dir or not os.path.isdir(project_dir):
+        return ""
+    target = os.path.join(project_dir, "JLC")
+    try:
+        os.makedirs(target, exist_ok=True)
+    except Exception:
+        return project_dir
+    return target
+
+
 def export_jlc_smt(session: Any, output_dir: str, prefix: str = "") -> ExportResult:
     """Write JLC-compatible BOM and CPL CSV files into *output_dir*."""
     parts, skipped = collect_smt_parts(session)
