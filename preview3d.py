@@ -23,6 +23,8 @@ try:
 except ImportError:  # allows parsing/unit-testing without wxPython
     wx = None
 
+from lcsc_i18n import T
+
 
 @dataclass
 class Triangle:
@@ -46,10 +48,12 @@ class PadGeometry:
 # Copper pad colour (slightly warm gold, like KiCad's 3D viewer).
 PAD_COLOR = (0.86, 0.68, 0.28)
 BOTTOM_PAD_COLOR = (0.74, 0.58, 0.24)
-HOLE_COLOR = (0.14, 0.14, 0.16)
+# Plated copper barrel inside a through-hole (connects top and bottom lands).
+BARREL_COLOR = (0.93, 0.64, 0.26)
 # Standard 1.6 mm PCB: separates top and bottom copper planes so a pad is not
 # drawn on top of its opposite-side counterpart.
 BOARD_THICKNESS = 1.6
+HOLE_SEGMENTS = 24
 
 
 def _fan_triangles(
@@ -64,21 +68,77 @@ def _fan_triangles(
     return out
 
 
+def _pad_outer_points(pad: PadGeometry, segments: int) -> list[tuple[float, float]]:
+    """Return points on the pad outline at evenly spaced angles around its centre."""
+    w = max(0.05, float(pad.width))
+    h = max(0.05, float(pad.height))
+    shape = (pad.shape or "RECT").upper()
+    rot = math.radians(-float(pad.rotation or 0.0))
+    cr, sr = math.cos(rot), math.sin(rot)
+
+    def xform(dx: float, dy: float) -> tuple[float, float]:
+        return (pad.cx + dx * cr - dy * sr, pad.cy + dx * sr + dy * cr)
+
+    pts: list[tuple[float, float]] = []
+    for i in range(segments):
+        ang = 2.0 * math.pi * i / segments
+        ct, st = math.cos(ang), math.sin(ang)
+        if shape in ("CIRCLE", "OVAL", "ELLIPSE"):
+            # Exact ellipse radius in direction (ct, st).
+            r = 1.0 / math.sqrt((ct / (w / 2.0)) ** 2 + (st / (h / 2.0)) ** 2)
+        else:
+            # Ray/rectangle intersection: clip against the four sides.
+            rx = (w / 2.0) / abs(ct) if abs(ct) > 1e-9 else float("inf")
+            ry = (h / 2.0) / abs(st) if abs(st) > 1e-9 else float("inf")
+            r = min(rx, ry)
+        pts.append(xform(r * ct, r * st))
+    return pts
+
+
+def _hole_radius(pad: PadGeometry) -> float:
+    hole = max(0.0, float(pad.hole_radius or 0.0))
+    if hole <= 0.02:
+        return 0.0
+    return min(hole, min(max(0.05, pad.width), max(0.05, pad.height)) * 0.45)
+
+
 def _pad_triangles(
     pad: PadGeometry,
     z: float,
     color: tuple[float, float, float] = PAD_COLOR,
-    hole_dir: float = 1.0,
 ) -> list[Triangle]:
-    """Convert one pad into flat copper triangles (plus a dark drill hole).
+    """Convert one pad into flat copper triangles at depth *z*.
 
-    *hole_dir* is +1 for a top-side pad (hole drawn just above the copper) and
-    -1 for a bottom-side pad (hole drawn just below the copper), so the exposed
-    side of a through-hole pad shows its drill opening from either viewpoint.
+    Through-hole pads (``hole_radius > 0``) are rendered as an annular land:
+    the centre stays open so the plated barrel wall built by
+    :func:`_barrel_triangles` is visible through the hole from above and below.
     """
     w = max(0.05, float(pad.width))
     h = max(0.05, float(pad.height))
     shape = (pad.shape or "RECT").upper()
+    hole = _hole_radius(pad)
+
+    if hole > 0.0:
+        n = HOLE_SEGMENTS
+        outer = _pad_outer_points(pad, n)
+        inner = [
+            (pad.cx + hole * math.cos(2 * math.pi * i / n),
+             pad.cy + hole * math.sin(2 * math.pi * i / n))
+            for i in range(n)
+        ]
+        tris: list[Triangle] = []
+        for i in range(n):
+            j = (i + 1) % n
+            o0, o1 = outer[i], outer[j]
+            i0, i1 = inner[i], inner[j]
+            tris.append(Triangle(
+                ((o0[0], o0[1], z), (o1[0], o1[1], z), (i1[0], i1[1], z)), color
+            ))
+            tris.append(Triangle(
+                ((o0[0], o0[1], z), (i1[0], i1[1], z), (i0[0], i0[1], z)), color
+            ))
+        return tris
+
     rot = math.radians(-float(pad.rotation or 0.0))
     cr, sr = math.cos(rot), math.sin(rot)
 
@@ -95,17 +155,40 @@ def _pad_triangles(
     else:
         pts = [xform(-w / 2, -h / 2), xform(w / 2, -h / 2),
                xform(w / 2, h / 2), xform(-w / 2, h / 2)]
-    tris = _fan_triangles(pts, z, color)
+    return _fan_triangles(pts, z, color)
 
-    hole = max(0.0, float(pad.hole_radius or 0.0))
-    if hole > 0.02:
-        r = min(hole, min(w, h) * 0.45)
-        hpts = [
-            (pad.cx + r * math.cos(2 * math.pi * i / 10),
-             pad.cy + r * math.sin(2 * math.pi * i / 10))
-            for i in range(10)
-        ]
-        tris.extend(_fan_triangles(hpts, z + 0.004 * hole_dir, HOLE_COLOR))
+
+def _barrel_triangles(
+    pad: PadGeometry,
+    z_top: float,
+    z_bottom: float,
+    color: tuple[float, float, float] = BARREL_COLOR,
+) -> list[Triangle]:
+    """Build the plated copper cylinder lining a through-hole.
+
+    The wall spans the full board thickness from the top copper plane to the
+    bottom copper plane along the drill radius, so the hole reads as a plated
+    barrel instead of a flat dark disc on each side.
+    """
+    hole = _hole_radius(pad)
+    if hole <= 0.0:
+        return []
+    n = HOLE_SEGMENTS
+    ring = [
+        (pad.cx + hole * math.cos(2 * math.pi * i / n),
+         pad.cy + hole * math.sin(2 * math.pi * i / n))
+        for i in range(n)
+    ]
+    tris: list[Triangle] = []
+    for i in range(n):
+        j = (i + 1) % n
+        (x0, y0), (x1, y1) = ring[i], ring[j]
+        tris.append(Triangle(
+            ((x0, y0, z_top), (x1, y1, z_top), (x1, y1, z_bottom)), color
+        ))
+        tris.append(Triangle(
+            ((x0, y0, z_top), (x1, y1, z_bottom), (x0, y0, z_bottom)), color
+        ))
     return tris
 
 
@@ -273,14 +356,20 @@ def parse_easyeda_obj(
         # Solder lands sit on the board surface (just below the component
         # body).  Top-side pads use the upper copper plane; bottom-side and
         # through-hole pads use the lower copper plane, BOARD_THICKNESS below.
+        # Through-hole pads also get a plated barrel wall connecting both
+        # planes, with open annular lands so the barrel is visible.
         top_z = min(0.0, off_z) - 0.03
         bottom_z = top_z - BOARD_THICKNESS
         for pad in pads:
             side = (pad.side or "top").lower()
             if side in ("top", "both"):
-                world_tris.extend(_pad_triangles(pad, top_z, PAD_COLOR, 1.0))
+                world_tris.extend(_pad_triangles(pad, top_z, PAD_COLOR))
             if side in ("bottom", "both"):
-                world_tris.extend(_pad_triangles(pad, bottom_z, BOTTOM_PAD_COLOR, -1.0))
+                world_tris.extend(_pad_triangles(pad, bottom_z, BOTTOM_PAD_COLOR))
+            if side in ("top", "bottom", "both") and _hole_radius(pad) > 0.0:
+                # Even a single-sided pad with a drill gets a plated wall down
+                # to the opposite plane (a plated slot/hole is conductive).
+                world_tris.extend(_barrel_triangles(pad, top_z, bottom_z))
 
     if not world_tris:
         return []
@@ -398,7 +487,7 @@ class Preview3DPanel(_PanelBase):
         if not self.triangles or w < 20 or h < 20:
             dc.SetTextForeground(wx.Colour(140, 152, 168))
             dc.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
-            text = "暂无 3D 模型"
+            text = T("暂无 3D 模型")
             tw, th = dc.GetTextExtent(text)
             dc.DrawText(text, ((w - tw) // 2, (h - th) // 2))
             return

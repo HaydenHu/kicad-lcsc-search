@@ -16,10 +16,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-TITLE = "LCSC / EasyEDA 搜索"
+from lcsc_i18n import (  # noqa: E402
+    PLUGIN_VERSION,
+    T,
+    current_language,
+    is_chinese,
+    load_language_from_disk,
+)
+
 MB_OK_ERROR = 0x00000010          # MB_OK | MB_ICONERROR
 MB_YESNO_QUESTION = 0x00000024    # MB_YESNO | MB_ICONQUESTION
 IDYES = 6
+TITLE = "LCSC / EasyEDA 搜索"       # translated + versioned via _title()
+
+
+def _title() -> str:
+    """Dialog caption / error-log title including the plugin version."""
+    return f"{T('LCSC / EasyEDA 搜索')} v{PLUGIN_VERSION}"
 
 
 # ----------------------------------------------------------------------
@@ -39,7 +52,7 @@ def _write_error_log(message: str) -> str:
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {TITLE}\n{message}\n\n")
+            fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {_title()}\n{message}\n\n")
     except Exception:
         pass
     return path
@@ -53,7 +66,7 @@ def _native_message_box(message: str, flags: int = MB_OK_ERROR) -> int:
             fn = ctypes.windll.user32.MessageBoxW
             fn.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
             fn.restype = ctypes.c_int
-            return int(fn(None, message, TITLE, flags))
+            return int(fn(None, message, _title(), flags))
     except Exception:
         pass
     return 0
@@ -115,12 +128,12 @@ def _install_excepthooks() -> None:
 def _show_error(message: str) -> None:
     """Always show the real error to the user and persist it to error.log."""
     log = _write_error_log(message)
-    full = f"{message}\n\n错误日志：{log}"
+    full = f"{message}\n\n" + T("错误日志：{path}").format(path=log)
     print(full, file=sys.stderr)
     try:
         _ensure_wx_app()
         import wx
-        wx.MessageBox(full, TITLE, wx.OK | wx.ICON_ERROR)
+        wx.MessageBox(full, _title(), wx.OK | wx.ICON_ERROR)
         return
     except Exception:
         pass
@@ -131,7 +144,7 @@ def _ask_yes_no(message: str) -> bool:
     try:
         _ensure_wx_app()
         import wx
-        return wx.MessageBox(message, TITLE, wx.YES_NO | wx.ICON_QUESTION) == wx.YES
+        return wx.MessageBox(message, _title(), wx.YES_NO | wx.ICON_QUESTION) == wx.YES
     except Exception:
         return _native_message_box(message, MB_YESNO_QUESTION) == IDYES
 
@@ -280,7 +293,7 @@ def _deps_from_kipy_error(exc: Exception) -> list[str]:
 # re-opening the plugin always picks up the latest code.  Order matters:
 # lowest-level modules first, so higher ones bind to the refreshed classes.
 _PLUGIN_MODULES = (
-    "lcsc_api", "preview3d", "photo_preview", "svg_preview",
+    "lcsc_i18n", "lcsc_api", "preview3d", "photo_preview", "svg_preview",
     "cursor_attach", "lcsc_converter", "lcsc_ipc", "lcsc_gui",
 )
 
@@ -314,19 +327,33 @@ def _missing_dependencies() -> list[str]:
     return missing
 
 
+def _sentence_join(items: list[str]) -> str:
+    return ("、" if is_chinese() else ", ").join(items)
+
+
 def _dependency_help(missing: list[str]) -> str:
     pip = os.path.join(sys.prefix, "Scripts", "python.exe")
     if not os.path.isfile(pip):
         pip = sys.executable
+    if is_chinese():
+        return (
+            "缺少运行依赖：" + "、".join(missing) + "\n\n"
+            "KiCad 首次启动插件时会自动安装依赖，但网络（PyPI 无法访问）可能导致失败。\n"
+            "请手动安装一次，然后重新打开插件：\n\n"
+            f"  1. 打开命令提示符，执行：\n"
+            f"  \"{pip}\" -m pip install -i "
+            "https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt\n\n"
+            "requirements.txt 位于本插件目录。若已配置其他可用镜像，可去掉 -i 参数；"
+            "也可按上面的提示在插件弹出窗口中点「是」自动安装。"
+        )
     return (
-        "缺少运行依赖：" + "、".join(missing) + "\n\n"
-        "KiCad 首次启动插件时会自动安装依赖，但网络（PyPI 无法访问）可能导致失败。\n"
-        "请手动安装一次，然后重新打开插件：\n\n"
-        f"  1. 打开命令提示符，执行：\n"
-        f"  \"{pip}\" -m pip install -i "
-        "https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt\n\n"
-        "requirements.txt 位于本插件目录。若已配置其他可用镜像，可去掉 -i 参数；"
-        "也可按上面的提示在插件弹出窗口中点「是」自动安装。"
+        T("缺少运行依赖：{missing}").format(missing=", ".join(missing)) + "\n\n"
+        + T("KiCad 首次启动插件时会自动安装依赖，但网络（PyPI 无法访问）可能导致失败。") + "\n"
+        + T("请手动安装一次，然后重新打开插件：") + "\n\n"
+        + "  1. " + T("打开命令提示符，执行：") + "\n"
+        + f"  \"{pip}\" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt\n\n"
+        + T("requirements.txt 位于本插件目录。若已配置其他可用镜像，可去掉 -i 参数；"
+            "也可按上面的提示在插件弹出窗口中点「是」自动安装。")
     )
 
 
@@ -334,14 +361,15 @@ def _auto_install_dependencies(missing: list[str]) -> tuple[bool, str]:
     """Retry pip install with the mirrors pinned in requirements.txt."""
     req = os.path.join(HERE, "requirements.txt")
     if not os.path.isfile(req):
-        return False, "未找到 requirements.txt"
-    if not _ask_yes_no(
-        f"缺少运行依赖：{'、'.join(missing)}\n\n"
-        "KiCad 自动安装依赖时可能因网络问题失败。\n"
-        "是否现在通过国内镜像（清华 / 阿里）自动安装？\n"
-        "wxPython 体积较大，通常需要 1–3 分钟。"
-    ):
-        return False, "用户取消自动安装"
+        return False, T("未找到 requirements.txt")
+    prompt = (
+        T("缺少运行依赖：{missing}").format(missing=_sentence_join(missing)) + "\n\n"
+        + T("KiCad 自动安装依赖时可能因网络问题失败。") + "\n"
+        + T("是否现在通过国内镜像（清华 / 阿里）自动安装？") + "\n"
+        + T("wxPython 体积较大，通常需要 1–3 分钟。")
+    )
+    if not _ask_yes_no(prompt):
+        return False, T("用户取消自动安装")
     cmd = [sys.executable, "-m", "pip", "install", "-r", req, "--disable-pip-version-check"]
     try:
         kwargs: dict = {"capture_output": True, "text": True, "timeout": 600}
@@ -357,6 +385,7 @@ def _auto_install_dependencies(missing: list[str]) -> tuple[bool, str]:
 
 
 def _main() -> int:
+    load_language_from_disk()
     _install_excepthooks()
     # kipy must be importable before hot-reload imports lcsc_ipc, whose module
     # top level does `from kipy import KiCad`.
@@ -377,35 +406,36 @@ def _main() -> int:
         if kipy_err is not None:
             if not found_kipy:
                 msg = (
-                    "找不到 KiCad 11 的 kipy 模块，插件内置的 kipy 兜底副本也不存在。\n\n"
-                    "请确认安装包完整（kipy_bundled 目录应随插件一起安装），"
-                    "或修复 KiCad 11 安装后重启。\n\n"
-                    f"当前 Python：{sys.executable}\n"
-                    f"KiCad 目录：{getattr(sys, 'base_prefix', sys.prefix)}\n"
-                    f"插件目录：{HERE}"
+                    T("找不到 KiCad 11 的 kipy 模块，插件内置的 kipy 兜底副本也不存在。") + "\n\n"
+                    + T("请确认安装包完整（kipy_bundled 目录应随插件一起安装），或修复 KiCad 11 安装后重启。")
+                    + "\n\n"
+                    + f"{T('当前 Python')}: {sys.executable}\n"
+                    f"{T('KiCad 目录')}: {getattr(sys, 'base_prefix', sys.prefix)}\n"
+                    f"{T('插件目录')}: {HERE}"
                 )
             else:
                 hint = (
-                    "检测到 PyPI 的 kicad-python 0.9.3 坏版，请在插件 Python 环境执行 "
-                    "pip uninstall kicad-python 后重启 KiCad。\n\n"
+                    T("检测到 PyPI 的 kicad-python 0.9.3 坏版，请在插件 Python 环境执行 pip uninstall kicad-python 后重启 KiCad。\n\n")
                     if "PageSettings" in str(kipy_err) else
-                    "通常是插件 venv 缺少 IPC 依赖（protobuf / pynng / zstandard）或版本不兼容。\n\n"
+                    T("通常是插件 venv 缺少 IPC 依赖（protobuf / pynng / zstandard）或版本不兼容。\n\n")
                 )
                 msg = (
-                    "已找到 KiCad 自带的 kipy，但导入失败：\n\n"
+                    T("已找到 KiCad 自带的 kipy，但导入失败：") + "\n\n"
                     f"{type(kipy_err).__name__}: {kipy_err}\n\n"
                     + hint
                     + _dependency_help(missing)
-                    + f"\n\n自动安装未成功：\n{detail}"
+                    + f"\n\n{T('自动安装未成功：')}\n{detail}"
                 )
             _show_error(msg)
             return 1
 
     _reload_plugin_modules()
+    # Reloading lcsc_i18n resets the language; restore the saved preference.
+    load_language_from_disk()
     if missing:
         installed, detail = _auto_install_dependencies(missing)
         if not installed:
-            _show_error(_dependency_help(missing) + f"\n\n自动安装未成功：\n{detail}")
+            _show_error(_dependency_help(missing) + f"\n\n{T('自动安装未成功：')}\n{detail}")
             return 1
 
     import wx
@@ -414,7 +444,7 @@ def _main() -> int:
         from kipy_bootstrap import ensure as _ensure_kipy11
         kipy_msg = _ensure_kipy11()
     except Exception as exc:
-        kipy_msg = f"kipy 环境检查失败：{exc}"
+        kipy_msg = T("kipy 环境检查失败：{exc}").format(exc=exc)
     if kipy_msg:
         _show_error(kipy_msg)
         return 1
@@ -427,20 +457,21 @@ def _main() -> int:
         session = KiCad11Session()
     except Exception as exc:
         _show_error(
-            "无法连接 KiCad 11 IPC API。\n\n"
-            "请确认：\n"
-            "  1. KiCad 11 已打开原理图或 PCB 编辑器；\n"
-            "  2. 偏好设置 → 插件 → 已勾选“启用 KiCad API”；\n"
-            "  3. 如打开了多个 KiCad 实例，请只保留一个。\n\n"
-            f"详细错误: {exc}"
+            T("无法连接 KiCad 11 IPC API。") + "\n\n"
+            + T("请确认：") + "\n"
+            + T("  1. KiCad 11 已打开原理图或 PCB 编辑器；") + "\n"
+            + T("  2. 偏好设置 → 插件 → 已勾选“启用 KiCad API”；") + "\n"
+            + T("  3. 如打开了多个 KiCad 实例，请只保留一个。")
+            + "\n\n"
+            + T("详细错误: {err}").format(err=exc)
         )
         return 1
 
     if not session.open_contexts:
         wx.MessageBox(
-            "当前没有打开原理图或 PCB 编辑器。\n"
-            "仍可搜索、预览并保存元件库，但放置按钮需要打开对应编辑器。",
-            TITLE,
+            T("当前没有打开原理图或 PCB 编辑器。\n"
+              "仍可搜索、预览并保存元件库，但放置按钮需要打开对应编辑器。"),
+            _title(),
             wx.OK | wx.ICON_INFORMATION,
         )
 
@@ -468,12 +499,17 @@ def main() -> int:
     try:
         return _main()
     except Exception:
-        _show_error(f"{TITLE} 插件启动失败:\n\n" + traceback.format_exc())
+        _show_error(
+            T("{title} 插件启动失败:\n\n{detail}").format(title=_title(), detail=traceback.format_exc())
+        )
         return 1
 
 
 def diagnose() -> int:
     """Print environment diagnostics (``python lcsc_action.py --diagnose``)."""
+    load_language_from_disk()
+    print(f"Plugin:       v{PLUGIN_VERSION} ({T('LCSC / EasyEDA 搜索')})")
+    print(f"Language:     {current_language()} (setting: {load_language_from_disk()})")
     print(f"Python:       {sys.executable}")
     print(f"base_prefix:  {getattr(sys, 'base_prefix', sys.prefix)}")
     print(f"error log:    {_error_log_path()}")

@@ -28,6 +28,18 @@ from lcsc_api import (
     PartInfo,
 )
 from lcsc_converter import ConvertResult, LcscConverter
+from lcsc_i18n import (
+    LANG_AUTO,
+    LANG_EN,
+    LANG_ZH,
+    PLUGIN_VERSION,
+    T,
+    caption,
+    current_language,
+    is_chinese,
+    language_setting_value,
+    set_language,
+)
 from lcsc_ipc import (
     CTX_FOOTPRINT,
     CTX_PCB,
@@ -42,6 +54,8 @@ from svg_preview import FallbackSvgPanel
 PLUGIN_IDENTIFIER = "com.lcsc.kicad.search"
 DEFAULT_LIB_NICKNAME = "LCSC_KICAD"
 
+# Column labels are Simplified Chinese source keys translated via lcsc_i18n.T
+# at render time, so changing the language does not need module reloads.
 COLUMNS = [
     ("实物图", 58),
     ("C 编号", 100),
@@ -52,6 +66,10 @@ COLUMNS = [
     ("价格", 70),
     ("类别", 90),
 ]
+
+
+def column_title(index: int) -> str:
+    return T(COLUMNS[index][0])
 
 THUMB_SIZE = 56
 # 自适应列宽：缩略图列保证容纳 56px 图片，其余列常规保底 44px；
@@ -100,10 +118,13 @@ def compute_column_widths(target: int) -> list[int]:
     return widths
 
 
-STOCK_COL = next((i for i, (n, _) in enumerate(COLUMNS) if n == "库存"), 5)
-PRICE_COL = next((i for i, (n, _) in enumerate(COLUMNS) if n == "价格"), 6)
+STOCK_COL = 5
+PRICE_COL = 6
 SORTABLE_COLS = (STOCK_COL, PRICE_COL)
-INTERACTIVE_HINT = "已吸附到鼠标指针：在 KiCad 中移动并单击放下（R 旋转，Esc 取消）"
+
+
+def interactive_hint() -> str:
+    return T("已吸附到鼠标指针：在 KiCad 中移动并单击放下（R 旋转，Esc 取消）")
 
 # --- 界面配色（浅色主题 + 蓝色强调色）---
 UI_BG = wx.Colour(244, 247, 251)
@@ -258,13 +279,21 @@ class LcscSearchFrame(wx.Frame):
         settings.setdefault("lib_nickname", DEFAULT_LIB_NICKNAME)
         settings.setdefault("symbol_position", [100.0, 100.0])
         settings.setdefault("source", SOURCE_LCSC)
+        settings.setdefault("language", LANG_AUTO)
+        # The language decides both the UI text and the search region/currency
+        # (Chinese -> China site/CNY, anything else -> English site/USD).
+        set_language(settings.get("language"))
         self.api = LcscApi(self.cache_dir)
         try:
             self.kicad_cli = session.kicad.get_kicad_binary_path("kicad-cli")
         except Exception:
             self.kicad_cli = ""
 
-        super().__init__(None, title="立创 / 立创EDA 元件搜索 — KiCad 11 IPC", size=(1420, 755))
+        super().__init__(
+            None,
+            title=f"{T('立创 / 立创EDA 元件搜索')} v{PLUGIN_VERSION} — KiCad 11 IPC",
+            size=(1420, 755),
+        )
         self.SetMinSize((1120, 655))
         self.SetBackgroundColour(UI_BG)
         self._set_window_icon()
@@ -311,13 +340,13 @@ class LcscSearchFrame(wx.Frame):
         header = wx.Panel(panel)
         header.SetBackgroundColour(UI_HEADER)
         hs = wx.BoxSizer(wx.HORIZONTAL)
-        title = wx.StaticText(header, label="立创元件搜索")
+        title = wx.StaticText(header, label=T("立创元件搜索"))
         title.SetFont(wx.Font(16, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         title.SetForegroundColour(wx.Colour(255, 255, 255))
-        sub = wx.StaticText(header, label="  基于 KiCad 11 IPC API · 搜索 / 预览 / 放置 / 保存库")
+        sub = wx.StaticText(header, label=T("  基于 KiCad 11 IPC API · 搜索 / 预览 / 放置 / 保存库"))
         sub.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
         sub.SetForegroundColour(wx.Colour(186, 205, 232))
-        badge = wx.StaticText(header, label="  KiCad 11  ")
+        badge = wx.StaticText(header, label=T("  KiCad 11 · v{version}  ").format(version=PLUGIN_VERSION))
         badge.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         badge.SetForegroundColour(wx.Colour(255, 255, 255))
         badge.SetBackgroundColour(UI_ACCENT)
@@ -330,22 +359,24 @@ class LcscSearchFrame(wx.Frame):
 
         # --- 搜索行
         top = wx.BoxSizer(wx.HORIZONTAL)
-        self.source_choice = wx.Choice(panel, choices=["立创商城 (LCSC)", "立创EDA 器件库"])
+        self.source_choice = wx.Choice(
+            panel, choices=[T("立创商城 (LCSC)"), T("立创EDA 器件库")]
+        )
         self.source_choice.SetSelection(
             0 if self.settings.get("source", SOURCE_LCSC) == SOURCE_LCSC else 1
         )
         self.keyword = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
-        self.keyword.SetHint("输入 C 编号 / 型号 / 关键字，例如 C25804、STM32F103C8T6、10k 0603")
+        self.keyword.SetHint(T("输入 C 编号 / 型号 / 关键字，例如 C25804、STM32F103C8T6、10k 0603"))
         self.keyword.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
-        self.search_btn = wx.Button(panel, label="搜索", size=(92, -1))
+        self.search_btn = wx.Button(panel, label=T("搜索"), size=(92, -1))
         self.search_btn.SetBackgroundColour(UI_ACCENT)
         self.search_btn.SetForegroundColour(wx.Colour(255, 255, 255))
         self.search_btn.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
-        self.prev_btn = wx.Button(panel, label="上一页", size=(72, -1))
-        self.next_btn = wx.Button(panel, label="下一页", size=(72, -1))
-        self.page_label = wx.StaticText(panel, label="第 1 页")
+        self.prev_btn = wx.Button(panel, label=T("上一页"), size=(72, -1))
+        self.next_btn = wx.Button(panel, label=T("下一页"), size=(72, -1))
+        self.page_label = wx.StaticText(panel, label=T("第 {page} 页").format(page=1))
         self.page_label.SetForegroundColour(UI_MUTED)
-        self.settings_btn = wx.Button(panel, label="库设置", size=(72, -1))
+        self.settings_btn = wx.Button(panel, label=T("库设置"), size=(72, -1))
 
         for ctrl in (self.source_choice, self.prev_btn, self.next_btn, self.settings_btn):
             ctrl.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
@@ -389,7 +420,9 @@ class LcscSearchFrame(wx.Frame):
         placeholder = self._make_placeholder_bitmap()
         self._thumb_placeholder_idx = self.image_list.Add(placeholder)  # index 0
 
-        results_box = wx.StaticBoxSizer(wx.VERTICAL, results_pane, "  搜索结果（拖拽分隔条调整大小，列宽自适应）")
+        results_box = wx.StaticBoxSizer(
+            wx.VERTICAL, results_pane, T("  搜索结果（拖拽分隔条调整大小，列宽自适应）")
+        )
         sb = results_box.GetStaticBox()
         sb.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         sb.SetForegroundColour(UI_ACCENT_DARK)
@@ -398,12 +431,12 @@ class LcscSearchFrame(wx.Frame):
         self.list = wx.ListCtrl(sb, style=list_style)
         self.list.SetBackgroundColour(UI_CARD)
         self.list.SetImageList(self.image_list, wx.IMAGE_LIST_SMALL)
-        for i, (name, width) in enumerate(COLUMNS):
-            self.list.InsertColumn(i, name, width=width)
+        for i, (_, width) in enumerate(COLUMNS):
+            self.list.InsertColumn(i, column_title(i), width=width)
         # 列标题默认引用 image index 0（占位相机图），需显式设为无图，
         # 否则每个列标题前都会出现相机图标并挤掉文字。
         for i in range(len(COLUMNS)):
-            self._set_column_title(i, COLUMNS[i][0])
+            self._set_column_title(i, column_title(i))
         self.list.SetMinSize((-1, 120))
         self.list.Bind(wx.EVT_SIZE, self._on_list_size)
         results_box.Add(self.list, 1, wx.EXPAND | wx.ALL, 4)
@@ -413,7 +446,7 @@ class LcscSearchFrame(wx.Frame):
         bottom_pane = wx.Panel(v_split)
         bottom_pane.SetBackgroundColour(UI_BG)
         bottom = wx.BoxSizer(wx.VERTICAL)
-        info_label = wx.StaticText(bottom_pane, label="元件信息")
+        info_label = wx.StaticText(bottom_pane, label=T("元件信息"))
         info_label.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         info_label.SetForegroundColour(UI_ACCENT_DARK)
         bottom.Add(info_label, 0, wx.LEFT | wx.TOP, 6)
@@ -428,7 +461,7 @@ class LcscSearchFrame(wx.Frame):
         status_panel.SetBackgroundColour(wx.Colour(229, 238, 250))
         self.status = wx.StaticText(
             status_panel,
-            label="就绪。选中元件后自动预览并预生成库；点击放置即吸附到鼠标指针。",
+            label=T("就绪。选中元件后自动预览并预生成库；点击放置即吸附到鼠标指针。"),
         )
         self.status.SetForegroundColour(UI_ACCENT_DARK)
         status_sizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -447,8 +480,8 @@ class LcscSearchFrame(wx.Frame):
         right = wx.BoxSizer(wx.VERTICAL)
         BTN_H = 40
         primary = wx.BoxSizer(wx.HORIZONTAL)
-        self.place_sch_btn = wx.Button(right_pane, label="放置到原理图", size=(-1, BTN_H))
-        self.place_pcb_btn = wx.Button(right_pane, label="放置到 PCB", size=(-1, BTN_H))
+        self.place_sch_btn = wx.Button(right_pane, label=T("放置到原理图"), size=(-1, BTN_H))
+        self.place_pcb_btn = wx.Button(right_pane, label=T("放置到 PCB"), size=(-1, BTN_H))
         for btn in (self.place_sch_btn, self.place_pcb_btn):
             btn.SetBackgroundColour(UI_ACCENT)
             btn.SetForegroundColour(wx.Colour(255, 255, 255))
@@ -456,11 +489,11 @@ class LcscSearchFrame(wx.Frame):
             primary.Add(btn, 1, wx.ALL, 3)
 
         secondary = wx.BoxSizer(wx.HORIZONTAL)
-        self.save_sym_btn = wx.Button(right_pane, label="保存符号库", size=(-1, BTN_H))
-        self.save_fp_btn = wx.Button(right_pane, label="保存封装库", size=(-1, BTN_H))
-        self.save_all_btn = wx.Button(right_pane, label="保存符号+封装+3D", size=(-1, BTN_H))
-        self.open_url_btn = wx.Button(right_pane, label="打开立创页面", size=(-1, BTN_H))
-        self.datasheet_btn = wx.Button(right_pane, label="数据手册", size=(-1, BTN_H))
+        self.save_sym_btn = wx.Button(right_pane, label=T("保存符号库"), size=(-1, BTN_H))
+        self.save_fp_btn = wx.Button(right_pane, label=T("保存封装库"), size=(-1, BTN_H))
+        self.save_all_btn = wx.Button(right_pane, label=T("保存符号+封装+3D"), size=(-1, BTN_H))
+        self.open_url_btn = wx.Button(right_pane, label=T("打开立创页面"), size=(-1, BTN_H))
+        self.datasheet_btn = wx.Button(right_pane, label=T("数据手册"), size=(-1, BTN_H))
         for btn in (
             self.save_sym_btn, self.save_fp_btn, self.save_all_btn,
             self.open_url_btn, self.datasheet_btn,
@@ -481,11 +514,11 @@ class LcscSearchFrame(wx.Frame):
             ("封装预览", lambda sb: self._make_svg_view(sb), "fp_view"),
         )
         for title, factory, attr in cells:
-            setattr(self, attr, grid.add_cell(title, factory))
+            setattr(self, attr, grid.add_cell(T(title), factory))
         self.photo_view.Bind(wx.EVT_LEFT_DCLICK, lambda e: self._toggle_preview_max("photo_view"))
         self.model3d_view.Bind(wx.EVT_LEFT_DCLICK, lambda e: self._toggle_preview_max("model3d_view"))
-        self.photo_view.SetToolTip("双击放大到整个预览区，再次双击还原")
-        self.model3d_view.SetToolTip("双击放大到整个预览区，再次双击还原")
+        self.photo_view.SetToolTip(T("双击放大到整个预览区，再次双击还原"))
+        self.model3d_view.SetToolTip(T("双击放大到整个预览区，再次双击还原"))
         right.Add(grid, 1, wx.EXPAND | wx.ALL, 4)
         right_pane.SetSizer(right)
         body.SplitVertically(left_pane, right_pane, -1)
@@ -736,10 +769,10 @@ class LcscSearchFrame(wx.Frame):
 
     def _set_sort_headers(self) -> None:
         """清除所有列标题箭头，并在当前排序列显示升序/降序指示。"""
-        for i, (base, _) in enumerate(COLUMNS):
-            self._set_column_title(i, base)
+        for i, (_, _) in enumerate(COLUMNS):
+            self._set_column_title(i, column_title(i))
         if self._sort_col in SORTABLE_COLS:
-            base = COLUMNS[self._sort_col][0]
+            base = column_title(self._sort_col)
             self._set_column_title(
                 self._sort_col, f"{base} {'▲' if self._sort_asc else '▼'}"
             )
@@ -769,14 +802,16 @@ class LcscSearchFrame(wx.Frame):
         self.save_all_btn.Enable(enabled)
         self.open_url_btn.Enable(has_selection)
         self.datasheet_btn.Enable(has_selection)
-        self.datasheet_btn.SetToolTip("打开所选元件的数据手册（PDF）；无直链时从立创商城商品页查找")
+        self.datasheet_btn.SetToolTip(
+            T("打开所选元件的数据手册（PDF）；无直链时从立创商城商品页查找")
+        )
         self.place_sch_btn.SetToolTip(
-            "通过 IPC 放置符号并吸附到鼠标，移动后在原理图单击放下（R 旋转，Esc 取消）"
-            if self.session.is_open(CTX_SCHEMATIC) else "请先在 KiCad 中打开原理图编辑器"
+            T("通过 IPC 放置符号并吸附到鼠标，移动后在原理图单击放下（R 旋转，Esc 取消）")
+            if self.session.is_open(CTX_SCHEMATIC) else T("请先在 KiCad 中打开原理图编辑器")
         )
         self.place_pcb_btn.SetToolTip(
-            "通过 IPC 放置封装并吸附到鼠标，移动后在 PCB 单击放下（R 旋转，Esc 取消）"
-            if self.session.is_open(CTX_PCB) else "请先在 KiCad 中打开 PCB 编辑器"
+            T("通过 IPC 放置封装并吸附到鼠标，移动后在 PCB 单击放下（R 旋转，Esc 取消）")
+            if self.session.is_open(CTX_PCB) else T("请先在 KiCad 中打开 PCB 编辑器")
         )
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
@@ -800,13 +835,20 @@ class LcscSearchFrame(wx.Frame):
             pass
 
     def _show_info(self, part: PartInfo, message: str = "") -> None:
+        source = T("立创商城") if part.source == SOURCE_LCSC else T("立创EDA 库")
         lines = [
-            f"C 编号: {part.lcsc or '-'}    来源: {'立创商城' if part.source == SOURCE_LCSC else '立创EDA 库'}",
-            f"型号: {part.display_name}    品牌: {part.brand or '-'}",
-            f"封装: {part.package or '-'}    库存: {part.stock or '-'}    价格: {part.price or '-'}",
+            T("C 编号: {lcsc}    来源: {source}").format(lcsc=part.lcsc or "-", source=source),
+            T("型号: {model}    品牌: {brand}").format(
+                model=part.display_name, brand=part.brand or "-"
+            ),
+            T("封装: {package}    库存: {stock}    价格: {price}").format(
+                package=part.package or "-", stock=part.stock or "-", price=part.price or "-"
+            ),
         ]
         if part.datasheet_url:
-            lines.append(f"数据手册: {part.datasheet_url}  （点击“数据手册”按钮打开）")
+            lines.append(T("数据手册: {url}  （点击“数据手册”按钮打开）").format(
+                url=part.datasheet_url
+            ))
         if message:
             lines.append(message)
         self.info.SetValue("\n".join(lines))
@@ -911,7 +953,7 @@ class LcscSearchFrame(wx.Frame):
 
     def _prewarm_done(self, part: PartInfo, prep: PreparedPart):
         if self.selected is part and not self._busy and not self._placing:
-            self._status("库已就绪：点击「放置」后元件吸附到鼠标指针，在 KiCad 中单击放下。")
+            self._status(T("库已就绪：点击「放置」后元件吸附到鼠标指针，在 KiCad 中单击放下。"))
 
     # ------------------------------------------------------------------
     # Search & preview
@@ -920,7 +962,10 @@ class LcscSearchFrame(wx.Frame):
     def _on_search(self, _event=None):
         kw = self.keyword.GetValue().strip()
         if not kw:
-            wx.MessageBox("请输入搜索关键字或立创 C 编号。", "提示", wx.OK | wx.ICON_INFORMATION)
+            wx.MessageBox(
+                T("请输入搜索关键字或立创 C 编号。"), caption("提示"),
+                wx.OK | wx.ICON_INFORMATION,
+            )
             return
         self._page = 1
         self._do_search(kw)
@@ -938,12 +983,16 @@ class LcscSearchFrame(wx.Frame):
         self.settings["source"] = source
         self._save_settings()
         token = self._search_token = self._search_token + 1
-        self._set_busy(True, f"正在搜索 {kw} ...")
+        self._set_busy(True, T("正在搜索 {kw} ...").format(kw=kw))
 
         def work():
             try:
                 if source == SOURCE_LCSC:
-                    parts, total = self.api.search_lcsc(kw, self._page, 20)
+                    # Region + currency follow the active language:
+                    # Chinese -> China site/CNY, other languages -> English site/USD.
+                    parts, total = self.api.search_lcsc(
+                        kw, self._page, 20, chinese=is_chinese()
+                    )
                 else:
                     parts, total = self.api.search_easyeda(kw, self._page, 20)
                 wx.CallAfter(self._search_done, token, parts, total, None)
@@ -968,18 +1017,20 @@ class LcscSearchFrame(wx.Frame):
         except Exception:
             pass
         try:
-            self.page_label.SetLabel(f"第 {self._page} 页 / 共 {total} 条")
+            self.page_label.SetLabel(
+                T("第 {page} 页 / 共 {total} 条").format(page=self._page, total=total)
+            )
         except Exception:
             pass
         if err:
-            self._status(f"搜索失败: {err}")
+            self._status(T("搜索失败: {err}").format(err=err))
             self.info.SetValue(str(err))
         elif not parts:
-            self._status("未找到匹配元件。可尝试立创 C 编号或切换搜索源。")
+            self._status(T("未找到匹配元件。可尝试立创 C 编号或切换搜索源。"))
             self.info.SetValue("")
             self._clear_previews()
         else:
-            self._status(f"找到 {total} 条结果。选中一行即可同时查看四项预览。")
+            self._status(T("找到 {total} 条结果。选中一行即可同时查看四项预览。").format(total=total))
             self.list.Select(0)
             # 核心加载：缩略图与预览必须执行，各自独立防护，互不阻断。
             try:
@@ -1116,8 +1167,9 @@ class LcscSearchFrame(wx.Frame):
                         self.list.Select(i)
             finally:
                 self._suppress_select = False
-            name = COLUMNS[col][0]
-            self._status(f"{name}已按{'升序' if self._sort_asc else '降序'}排列。")
+            name = column_title(col)
+            order = T("升序") if self._sort_asc else T("降序")
+            self._status(T("{name}已按{order}排列。").format(name=name, order=order))
         event.Skip()
 
     def _clear_previews(self):
@@ -1128,7 +1180,7 @@ class LcscSearchFrame(wx.Frame):
 
     def _load_preview(self, part: PartInfo):
         self.selected = part
-        self._show_info(part, "正在加载预览与库条目 ...")
+        self._show_info(part, T("正在加载预览与库条目 ..."))
         self._clear_previews()
         self._update_context()
         # Pre-generate KiCad libraries in the background so placing is instant.
@@ -1181,9 +1233,9 @@ class LcscSearchFrame(wx.Frame):
         self.svgs = svgs
         self._show_svg(self.sym_view, svgs.get("symbol", ""))
         self._show_svg(self.fp_view, svgs.get("footprint", ""))
-        note = "" if not err else f"预览加载提示: {err}"
+        note = "" if not err else T("预览加载提示: {err}").format(err=err)
         if not svgs.get("symbol") and not svgs.get("footprint"):
-            note = "未获取到官方 SVG 预览；可点击“保存”后由 KiCad 生成库文件。"
+            note = T("未获取到官方 SVG 预览；可点击“保存”后由 KiCad 生成库文件。")
         self._show_info(part, note)
 
     def _load_3d(self, part: PartInfo):
@@ -1221,7 +1273,10 @@ class LcscSearchFrame(wx.Frame):
             self.model3d_view.set_model(obj, pads, offset, rotation)
         else:
             self.model3d_view.clear()
-            note = "该元件暂无 3D 模型" if not err else f"3D 模型加载失败: {err}"
+            note = (
+                T("该元件暂无 3D 模型") if not err
+                else T("3D 模型加载失败: {err}").format(err=err)
+            )
             cur = self.info.GetValue()
             if note not in cur:
                 self._show_info(part, note)
@@ -1234,8 +1289,8 @@ class LcscSearchFrame(wx.Frame):
         targets = self._selected_parts()
         if not targets or self._busy or self._placing:
             return
-        label = targets[0].key if len(targets) == 1 else f"{len(targets)} 个元件"
-        self._set_busy(True, f"正在处理 {label} ...")
+        label = targets[0].key if len(targets) == 1 else T("{n} 个元件").format(n=len(targets))
+        self._set_busy(True, T("正在处理 {label} ...").format(label=label))
 
         def work():
             messages: list[str] = []
@@ -1248,7 +1303,8 @@ class LcscSearchFrame(wx.Frame):
                 except Exception as exc:
                     err = exc
                     break
-            summary = "；".join(messages) or f"已处理 {len(targets)} 个元件"
+            sep = "；" if is_chinese() else "; "
+            summary = sep.join(messages) or T("已处理 {n} 个元件").format(n=len(targets))
             wx.CallAfter(self._action_done, targets[0], summary, err)
 
         threading.Thread(target=work, daemon=True).start()
@@ -1257,9 +1313,12 @@ class LcscSearchFrame(wx.Frame):
         self._set_busy(False)
         if err is not None:
             detail = "".join(traceback.format_exception_only(type(err), err)).strip()
-            self._status(f"操作失败: {detail}")
-            self._show_info(part, f"操作失败: {detail}")
-            wx.MessageBox(f"{detail}\n\n请查看 KiCad 消息面板或确认 API 已启用。", "操作失败", wx.OK | wx.ICON_ERROR)
+            self._status(T("操作失败: {detail}").format(detail=detail))
+            self._show_info(part, T("操作失败: {detail}").format(detail=detail))
+            wx.MessageBox(
+                f"{detail}\n\n{T('请查看 KiCad 消息面板或确认 API 已启用。')}",
+                caption("操作失败"), wx.OK | wx.ICON_ERROR,
+            )
         else:
             self._status(message)
             self._show_info(part, message)
@@ -1274,8 +1333,8 @@ class LcscSearchFrame(wx.Frame):
         batch = len(targets) > 1
         self._placing = True
         self._set_busy(True, (
-            f"正在准备 {len(targets)} 个元件并放置 ..." if batch
-            else f"正在准备 {primary.key} 并吸附到鼠标 ..."
+            T("正在准备 {n} 个元件并放置 ...").format(n=len(targets)) if batch
+            else T("正在准备 {key} 并吸附到鼠标 ...").format(key=primary.key)
         ))
         # Let the KiCad editor come to the front so the cursor-attached item is visible.
         self.Lower()
@@ -1285,22 +1344,28 @@ class LcscSearchFrame(wx.Frame):
                 part = primary
                 prep = self._ensure_prepared_bg(part)
                 if prep is None:
-                    raise RuntimeError("元件库准备失败，请查看 KiCad 消息面板")
+                    raise RuntimeError(T("元件库准备失败，请查看 KiCad 消息面板"))
                 pos = tuple(self.settings.get("symbol_position", [100.0, 100.0]))
                 pos_mm = (float(pos[0]), float(pos[1]))
                 if target == CTX_SCHEMATIC:
                     if not prep.symbol_lib_id:
-                        raise RuntimeError("符号转换失败")
+                        raise RuntimeError(T("符号转换失败"))
                     _item, attached = self.session.place_symbol_interactive(prep.symbol_lib_id, pos_mm)
-                    msg = f"符号 {prep.symbol_lib_id}：{INTERACTIVE_HINT}" if attached else (
-                        f"已放置到原理图: {prep.symbol_lib_id} (位置 {pos_mm[0]:g}, {pos_mm[1]:g} mm)"
+                    msg = (
+                        T("符号 {lib_id}：{hint}").format(lib_id=prep.symbol_lib_id, hint=interactive_hint())
+                        if attached
+                        else T("已放置到原理图: {lib_id} (位置 {x}, {y} mm)").format(
+                            lib_id=prep.symbol_lib_id, x=f"{pos_mm[0]:g}", y=f"{pos_mm[1]:g}"
+                        )
                     )
                 else:
                     if not prep.footprint_lib_id:
-                        raise RuntimeError("封装转换失败")
+                        raise RuntimeError(T("封装转换失败"))
                     _item, attached = self.session.place_footprint_interactive(prep.footprint_lib_id)
-                    msg = f"封装 {prep.footprint_lib_id}：{INTERACTIVE_HINT}" if attached else (
-                        f"已放置到 PCB: {prep.footprint_lib_id}"
+                    msg = (
+                        T("封装 {lib_id}：{hint}").format(lib_id=prep.footprint_lib_id, hint=interactive_hint())
+                        if attached
+                        else T("已放置到 PCB: {lib_id}").format(lib_id=prep.footprint_lib_id)
                     )
                 wx.CallAfter(self._place_done, part, msg, None, attached)
                 return
@@ -1313,20 +1378,22 @@ class LcscSearchFrame(wx.Frame):
             for i, part in enumerate(targets):
                 prep = self._ensure_prepared_bg(part)
                 if prep is None:
-                    raise RuntimeError(f"{part.key} 元件库准备失败")
+                    raise RuntimeError(T("{key} 元件库准备失败").format(key=part.key))
                 pos_mm = (bx + (i % 8) * step, by + (i // 8) * step)
                 if target == CTX_SCHEMATIC:
                     if not prep.symbol_lib_id:
-                        raise RuntimeError(f"{part.key} 符号转换失败")
+                        raise RuntimeError(T("{key} 符号转换失败").format(key=part.key))
                     self.session.place_symbol(prep.symbol_lib_id, pos_mm)
                     placed.append(prep.symbol_lib_id)
                 else:
                     if not prep.footprint_lib_id:
-                        raise RuntimeError(f"{part.key} 封装转换失败")
+                        raise RuntimeError(T("{key} 封装转换失败").format(key=part.key))
                     self.session.place_footprint(prep.footprint_lib_id, pos_mm)
                     placed.append(prep.footprint_lib_id)
-            where = "原理图" if target == CTX_SCHEMATIC else "PCB"
-            msg = f"已批量放置 {len(placed)} 个元件到{where}: {', '.join(placed)}"
+            where = T("原理图") if target == CTX_SCHEMATIC else T("PCB")
+            msg = T("已批量放置 {n} 个元件到{where}: {list}").format(
+                n=len(placed), where=where, list=", ".join(placed)
+            )
             wx.CallAfter(self._place_done, primary, msg, None, False)
 
         def runner():
@@ -1345,17 +1412,17 @@ class LcscSearchFrame(wx.Frame):
         if err is not None:
             self.Raise()
             detail = "".join(traceback.format_exception_only(type(err), err)).strip()
-            self._status(f"放置失败: {detail}")
-            self._show_info(part, f"放置失败: {detail}")
-            hint = "请确认 KiCad API 已启用，且当前没有正在进行的交互放置（按 Esc 取消）。"
+            self._status(T("放置失败: {detail}").format(detail=detail))
+            self._show_info(part, T("放置失败: {detail}").format(detail=detail))
+            hint = T("请确认 KiCad API 已启用，且当前没有正在进行的交互放置（按 Esc 取消）。")
             if "not found" in detail.lower():
-                hint += (
-                    "\n\n若提示找不到 LCSC_KICAD 库中的符号/封装，请完全退出并重启 KiCad 11："
+                hint += "\n\n" + T(
+                    "若提示找不到 LCSC_KICAD 库中的符号/封装，请完全退出并重启 KiCad 11："
                     "首次安装本插件或更新库表后，KiCad 需要重启才会加载新的全局库表。"
                 )
             wx.MessageBox(
                 f"{detail}\n\n{hint}",
-                "放置失败", wx.OK | wx.ICON_ERROR,
+                caption("放置失败"), wx.OK | wx.ICON_ERROR,
             )
         else:
             self._status(message)
@@ -1369,7 +1436,10 @@ class LcscSearchFrame(wx.Frame):
                 footprint=mode in ("footprint", "all"),
                 model3d=mode == "all",
             )
-            return "；".join(res.messages) or "已保存到 KiCad 库"
+            lines = ["；".join(res.messages) or T("已保存到 KiCad 库")] if is_chinese() else [
+            "; ".join(res.messages) or T("已保存到 KiCad 库")
+        ]
+        return lines[0]
 
         self._run_action(action)
 
@@ -1379,10 +1449,9 @@ class LcscSearchFrame(wx.Frame):
             return
         urls: list[str] = []
         for part in parts:
-            # 立创商城中文站（item.szlcsc.com）优先；无商品 ID 时用中文站站内搜索。
-            url = part.cn_page_url or part.url or (
-                f"https://www.lcsc.com/product-detail/{part.lcsc}.html" if part.lcsc else ""
-            )
+            # Chinese UI opens the 立创商城中文站; other languages open the
+            # English site product page.
+            url = part.shop_url()
             if url and url not in urls:
                 urls.append(url)
         if urls:
@@ -1391,14 +1460,17 @@ class LcscSearchFrame(wx.Frame):
             for url in urls:
                 webbrowser.open(url)
         else:
-            wx.MessageBox("所选元件没有可用的商城页面链接。", "提示", wx.OK | wx.ICON_INFORMATION)
+            wx.MessageBox(
+                T("所选元件没有可用的商城页面链接。"), caption("提示"),
+                wx.OK | wx.ICON_INFORMATION,
+            )
 
     def _on_open_datasheet(self, _event):
         """Open the datasheet PDF for every selected part (deduplicated)."""
         parts = self._selected_parts()
         if not parts or self._busy:
             return
-        self._set_busy(True, "正在获取数据手册链接 ...")
+        self._set_busy(True, T("正在获取数据手册链接 ..."))
 
         def work():
             urls: list[str] = []
@@ -1425,40 +1497,55 @@ class LcscSearchFrame(wx.Frame):
             # 没有直链时退回中文站商品页，用户可在页面内点击“数据手册”。
             pages: list[str] = []
             for part in no_link:
-                page = part.cn_page_url or part.url or (
-                    f"https://www.lcsc.com/product-detail/{part.lcsc}.html" if part.lcsc else ""
-                )
+                page = part.shop_url()
                 if page and page not in pages:
                     pages.append(page)
             if pages:
                 for page in pages:
                     webbrowser.open(page)
-                self._status("未找到直接数据手册链接，已打开立创商城商品页，请在页面内点击“数据手册”。")
+                self._status(T("未找到直接数据手册链接，已打开立创商城商品页，请在页面内点击“数据手册”。"))
             else:
-                wx.MessageBox("所选元件没有可用的数据手册链接。", "提示", wx.OK | wx.ICON_INFORMATION)
+                wx.MessageBox(
+                    T("所选元件没有可用的数据手册链接。"), caption("提示"),
+                    wx.OK | wx.ICON_INFORMATION,
+                )
             return
 
         for url in urls:
             webbrowser.open(url)
-        note = f"已打开 {len(urls)} 个数据手册。"
+        note = T("已打开 {n} 个数据手册。").format(n=len(urls))
         if no_link:
-            note += f"另有 {len(no_link)} 个元件未找到直链。"
+            note += T("另有 {n} 个元件未找到直链。").format(n=len(no_link))
         self._status(note)
         if self.selected is not None:
             self._show_info(self.selected, note)
 
+    def _reopen_for_language(self):
+        """Rebuild the frame after a language change so every label refreshes."""
+        # Invalidate pending search/preview callbacks from this frame so they
+        # cannot touch controls after the window is destroyed.
+        self._search_token += 1
+        self._preview_token += 1
+        self.selected = None
+        try:
+            frame = LcscSearchFrame(self.session, self.settings)
+            frame.Show()
+        except Exception:
+            return
+        self.Destroy()
+
     def _on_settings(self, _event):
         dlg = wx.Dialog(
             self,
-            title="KiCad 库与放置设置",
-            size=(560, 300),
+            title=f"{T('KiCad 库与放置设置')} — v{PLUGIN_VERSION}",
+            size=(620, 390),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         dlg.SetAffirmativeId(wx.ID_OK)
         dlg.SetEscapeId(wx.ID_CANCEL)
         panel = wx.Panel(dlg)
         sizer = wx.BoxSizer(wx.VERTICAL)
-        grid = wx.FlexGridSizer(4, 2, 8, 8)
+        grid = wx.FlexGridSizer(5, 2, 8, 8)
         grid.AddGrowableCol(1)
 
         lib_root = wx.TextCtrl(panel, value=self.settings.get("lib_root", ""))
@@ -1467,21 +1554,51 @@ class LcscSearchFrame(wx.Frame):
         sx = wx.TextCtrl(panel, value=str(pos[0]))
         sy = wx.TextCtrl(panel, value=str(pos[1]))
 
+        # Language choice: auto (system), Simplified Chinese, English.  The
+        # selection also switches the LCSC site and price currency (CNY vs USD).
+        lang_values = [LANG_AUTO, LANG_ZH, LANG_EN]
+        lang_labels = [T("跟随系统（自动）"), T("简体中文"), "English"]
+        lang_current = language_setting_value(self.settings.get("language"))
+        lang_choice = wx.Choice(panel, choices=lang_labels)
+        lang_choice.SetSelection(
+            lang_values.index(lang_current) if lang_current in lang_values else 0
+        )
+        lang_row = wx.BoxSizer(wx.HORIZONTAL)
+        lang_row.Add(lang_choice, 0, wx.ALIGN_CENTER_VERTICAL)
+        lang_hint = wx.StaticText(
+            panel, label=T("界面语言（搜索站点与价格币种随语言切换）")
+        )
+        lang_hint.SetForegroundColour(UI_MUTED)
+        lang_hint.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        lang_row.Add(lang_hint, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, 10)
+
         for label, ctrl in (
-            ("KiCad 库根目录", lib_root),
-            ("库昵称 (LIB_ID 前缀)", nickname),
-            ("原理图初始位置 X (mm)", sx),
-            ("原理图初始位置 Y (mm)", sy),
+            (T("语言"), lang_row),
+            (T("KiCad 库根目录"), lib_root),
+            (T("库昵称 (LIB_ID 前缀)"), nickname),
+            (T("原理图初始位置 X (mm)"), sx),
+            (T("原理图初始位置 Y (mm)"), sy),
         ):
             grid.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
-            grid.Add(ctrl, 1, wx.EXPAND)
+            if isinstance(ctrl, wx.Sizer):
+                grid.Add(ctrl, 1, wx.EXPAND)
+            else:
+                grid.Add(ctrl, 1, wx.EXPAND)
         sizer.Add(grid, 0, wx.EXPAND | wx.ALL, 12)
         tip = wx.StaticText(
             panel,
-            label="元件将保存为 <库昵称>.kicad_sym、<库昵称>.pretty/ 与 <库昵称>.3dshapes/，\n"
-                  "并自动加入 KiCad 全局符号/封装库表（通过 IPC API 通知当前会话）。",
+            label=T(
+                "元件将保存为 <库昵称>.kicad_sym、<库昵称>.pretty/ 与 <库昵称>.3dshapes/，\n"
+                "并自动加入 KiCad 全局符号/封装库表（通过 IPC API 通知当前会话）。"
+            ),
         )
-        sizer.Add(tip, 0, wx.ALL, 12)
+        sizer.Add(tip, 0, wx.LEFT | wx.RIGHT | wx.TOP, 12)
+        version_label = wx.StaticText(
+            panel, label=f"{T('LCSC / EasyEDA 元件搜索')}  v{PLUGIN_VERSION}"
+        )
+        version_label.SetForegroundColour(UI_MUTED)
+        version_label.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        sizer.Add(version_label, 0, wx.ALL, 12)
         panel.SetSizer(sizer)
 
         # 标准按钮由 dlg 创建，必须挂到 dlg 自己的 sizer；
@@ -1494,18 +1611,30 @@ class LcscSearchFrame(wx.Frame):
         dlg.SetSizer(dlg_sizer)
         dlg.CentreOnParent()
 
+        reopen = False
         try:
             if dlg.ShowModal() == wx.ID_OK:
                 try:
                     self.settings["lib_root"] = lib_root.GetValue().strip() or self.settings["lib_root"]
                     self.settings["lib_nickname"] = nickname.GetValue().strip() or DEFAULT_LIB_NICKNAME
                     self.settings["symbol_position"] = [float(sx.GetValue()), float(sy.GetValue())]
+                    sel = lang_choice.GetSelection()
+                    new_lang_setting = lang_values[sel] if 0 <= sel < len(lang_values) else LANG_AUTO
+                    self.settings["language"] = new_lang_setting
+                    old_lang = current_language()
+                    new_lang = set_language(new_lang_setting)
                     self._save_settings()
                     self._prepared.clear()
+                    reopen = new_lang != old_lang
                 except ValueError:
-                    wx.MessageBox("坐标必须是数字。", "设置", wx.OK | wx.ICON_WARNING)
+                    wx.MessageBox(
+                        T("坐标必须是数字。"), caption("设置"), wx.OK | wx.ICON_WARNING
+                    )
         finally:
             dlg.Destroy()
+        if reopen:
+            self._status(T("界面语言已切换，正在重新打开插件窗口 ..."))
+            wx.CallAfter(self._reopen_for_language)
 
     def _on_close(self, event):
         self._save_settings()

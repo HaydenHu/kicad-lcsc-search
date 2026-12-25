@@ -38,6 +38,7 @@ from easyeda2kicad.easyeda.easyeda_svg_renderer import (
     render_symbol_svg,
 )
 
+from lcsc_i18n import is_chinese, T
 from preview3d import PadGeometry
 
 SOURCE_LCSC = "lcsc"
@@ -105,6 +106,22 @@ class PartInfo:
         if self.component_id:
             return f"https://item.szlcsc.com/{self.component_id}.html"
         return ""
+
+    @property
+    def intl_page_url(self) -> str:
+        """LCSC English / international product page."""
+        return f"https://www.lcsc.com/product-detail/{self.lcsc}.html" if self.lcsc else ""
+
+    def shop_url(self, chinese: bool | None = None) -> str:
+        """Product page in the site matching the active language."""
+        if chinese is None:
+            chinese = is_chinese()
+        if chinese:
+            return self.cn_page_url or self.url or self.intl_page_url
+        url = (self.url or "").strip()
+        if url and "szlcsc.com" not in url:
+            return url
+        return self.intl_page_url or url or self.cn_page_url
 
     @property
     def datasheet_url(self) -> str:
@@ -208,7 +225,7 @@ class LcscApi:
                 last_err = exc
                 if attempt < retries:
                     time.sleep(0.8 * (attempt + 1))
-        raise LcscApiError(f"请求失败 ({url.split('/')[2]}): {last_err}")
+        raise LcscApiError(T("请求失败 ({host}): {err}").format(url=url, host=url.split('/')[2], err=last_err))
 
     def _disk_get(self, name: str) -> str | None:
         if not self.cache_dir:
@@ -252,10 +269,10 @@ class LcscApi:
         url = SZLCSC_SEARCH_URL + "?" + urllib.parse.urlencode(params)
         html = self._fetch_html(url, timeout=14)
         if not html or "__NEXT_DATA__" not in html:
-            raise LcscApiError("立创商城中文站搜索页不可用")
+            raise LcscApiError(T("立创商城中文站搜索页不可用"))
         match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
         if not match:
-            raise LcscApiError("立创商城中文站搜索数据解析失败")
+            raise LcscApiError(T("立创商城中文站搜索数据解析失败"))
         data = json.loads(match.group(1))
         page_props = ((data.get("props") or {}).get("pageProps") or {})
         so_data = page_props.get("soData") or {}
@@ -334,7 +351,7 @@ class LcscApi:
                 last_error = exc
                 logging.warning("JLCPCB search via %s failed: %s", host, exc)
         if raw is None:
-            raise LcscApiError(f"立创商城搜索失败（所有节点均不可用）: {last_error}")
+            raise LcscApiError(T("立创商城搜索失败（所有节点均不可用）: {err}").format(err=last_error))
         page_info = (raw.get("data") or {}).get("componentPageInfo") or {}
         results: list[dict[str, Any]] = []
         for item in page_info.get("list") or []:
@@ -382,22 +399,55 @@ class LcscApi:
             })
         return {"total": int(page_info.get("total") or 0), "results": results}
 
-    def search_lcsc(self, keyword: str, page: int = 1, page_size: int = 20) -> tuple[list[PartInfo], int]:
-        """Search 立创商城中文站（人民币）；失败时回退 JLCPCB 海外接口（美元）。"""
+    def search_lcsc(
+        self, keyword: str, page: int = 1, page_size: int = 20,
+        chinese: bool | None = None,
+    ) -> tuple[list[PartInfo], int]:
+        """Search LCSC with the site and currency matching the active language.
+
+        * Chinese -> 立创商城中国站 (CNY, ¥) first, falling back to the
+          JLCPCB/LCSC English API (USD, $) when the China site is unavailable.
+        * Any other language -> English/overseas JLCPCB API (USD, $) first.
+        """
         kw = keyword.strip()
         if not kw:
             return [], 0
+        if chinese is None:
+            chinese = is_chinese()
         raw: dict[str, Any] | None = None
-        try:
-            raw = self._search_szlcsc_raw(kw, page, page_size)
-        except Exception as exc:
-            logging.warning("SZLCSC search failed, falling back to JLCPCB API: %s", exc)
-        if raw is None or not raw.get("results"):
+        if chinese:
+            try:
+                raw = self._search_szlcsc_raw(kw, page, page_size)
+            except Exception as exc:
+                logging.warning("SZLCSC search failed, falling back to JLCPCB API: %s", exc)
+            if raw is None or not raw.get("results"):
+                try:
+                    raw = self._search_lcsc_raw(kw, page, page_size)
+                except Exception:
+                    self._throttle()
+                    raw = self._api.search_jlcpcb_components(kw, page=page, page_size=page_size)
+        else:
+            # English site: JLCPCB/LCSC overseas API returns USD prices and
+            # English part metadata.
             try:
                 raw = self._search_lcsc_raw(kw, page, page_size)
-            except Exception:
+            except Exception as exc:
+                logging.warning("JLCPCB English search failed, trying fallbacks: %s", exc)
+            if raw is None or not raw.get("results"):
                 self._throttle()
-                raw = self._api.search_jlcpcb_components(kw, page=page, page_size=page_size)
+                try:
+                    raw = self._api.search_jlcpcb_components(
+                        kw, page=page, page_size=page_size
+                    )
+                except Exception:
+                    raw = None
+            if raw is None or not raw.get("results"):
+                # Last resort when every English endpoint is unreachable: the
+                # China site (prices are kept in their real CNY currency).
+                try:
+                    raw = self._search_szlcsc_raw(kw, page, page_size)
+                except Exception:
+                    raw = {"total": 0, "results": []}
         parts: list[PartInfo] = []
         for item in raw.get("results") or []:
             lcsc = str(item.get("lcsc") or "").strip()
@@ -510,30 +560,40 @@ class LcscApi:
         if key in self._datasheet_cache:
             return self._datasheet_cache[key]
         url = part.datasheet_url
-        if not url and (part.component_id or part.lcsc):
-            page_url = part.cn_page_url or (
-                f"https://www.lcsc.com/product-detail/{part.lcsc}.html" if part.lcsc else ""
-            )
-            if page_url:
+        if not url and part.lcsc:
+            # Product page in the language-matching site first; fall back to
+            # the other market when the datasheet block is missing there.
+            if is_chinese():
+                pages = [part.cn_page_url, part.intl_page_url, part.url]
+            else:
+                pages = [part.shop_url(False), part.intl_page_url, part.cn_page_url]
+            for page_url in pages:
+                if not page_url or not page_url.lower().startswith(("http://", "https://")):
+                    continue
                 html = self._fetch_html(page_url)
                 marker = re.search(r'"fileType"\s*:\s*"pdf_property"', html)
-                if marker:
-                    # The nearest detailVOList before the marker belongs to the
-                    # datasheet entry; ignore certification/ROHS PDFs.
-                    start = html.rfind('"detailVOList"', 0, marker.start())
-                    if start >= 0:
-                        links = re.findall(
-                            r'"(?:linkAddress|fileUrl)"\s*:\s*"([^"]+)"',
-                            html[start:marker.start()],
-                        )
-                        if links:
-                            link = links[-1].strip()
-                            if link.startswith("//"):
-                                url = "https:" + link
-                            elif link.startswith("/"):
-                                url = "https://item.szlcsc.com" + link
-                            elif link.lower().startswith(("http://", "https://")):
-                                url = link
+                if not marker:
+                    continue
+                # The nearest detailVOList before the marker belongs to the
+                # datasheet entry; ignore certification/ROHS PDFs.
+                start = html.rfind('"detailVOList"', 0, marker.start())
+                if start < 0:
+                    continue
+                links = re.findall(
+                    r'"(?:linkAddress|fileUrl)"\s*:\s*"([^"]+)"',
+                    html[start:marker.start()],
+                )
+                if not links:
+                    continue
+                link = links[-1].strip()
+                if link.startswith("//"):
+                    url = "https:" + link
+                elif link.startswith("/"):
+                    url = "https://item.szlcsc.com" + link
+                elif link.lower().startswith(("http://", "https://")):
+                    url = link
+                if url:
+                    break
         self._datasheet_cache[key] = url
         return url
 
@@ -693,7 +753,7 @@ class LcscApi:
             # Simple client-side pagination over the flat list returned by EasyEDA
             start = (page - 1) * page_size
             return parts[start:start + page_size], len(parts)
-        raise LcscApiError(f"立创 EDA 库搜索失败: {last_err}")
+        raise LcscApiError(T("立创 EDA 库搜索失败: {err}").format(err=last_err))
 
     # ------------------------------------------------------------------
     # CAD data / previews
@@ -738,7 +798,9 @@ class LcscApi:
             if retry_on_403 and err:
                 time.sleep(1.5)
                 return self.get_cad_data(part, retry_on_403=False)
-            raise LcscApiError(f"无法获取 {key} 的立创 EDA 元件数据: {err or '空响应'}")
+            raise LcscApiError(T("无法获取 {key} 的立创 EDA 元件数据: {err}").format(
+                key=key, err=err or T("空响应")
+            ))
 
         self._cad_cache[key] = data
         self._disk_put(f"cad_{key}.json", json.dumps(data, ensure_ascii=False))

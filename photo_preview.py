@@ -6,6 +6,8 @@ import io
 
 import wx
 
+from lcsc_i18n import T
+
 
 class ProductPhotoPanel(wx.Panel):
     def __init__(self, parent):
@@ -96,7 +98,7 @@ class ProductPhotoPanel(wx.Panel):
             dc.SetTextForeground(wx.Colour(120, 134, 152))
             font = wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
             dc.SetFont(font)
-            text = "该元件暂无实物照片"
+            text = T("该元件暂无实物照片")
             tw, th = dc.GetTextExtent(text)
             dc.DrawText(text, (max(8, (w - tw) // 2), max(8, h // 2 - th // 2 + 18)))
             # 简易相机图标
