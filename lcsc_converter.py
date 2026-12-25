@@ -38,7 +38,7 @@ SYM_LIB_HEADER = (
 # Marks STEP files whose EasyEDA rotation/centring/offset have been baked in
 # as a valid rigid transform.  Bump this when the bake rule changes so cached
 # STEP files from older versions are regenerated instead of reused.
-STEP_BAKE_MARKER = "/* LCSC_KICAD_BAKED_2 */"
+STEP_BAKE_MARKER = "/* LCSC_KICAD_BAKED_4 */"
 
 
 @dataclass
@@ -243,6 +243,8 @@ class LcscConverter:
         not reliably apply ``rotate`` to them, so placement must be baked into
         the STEP itself.  To match the 3D preview (and EasyEDA's 2D outline):
 
+          0. Keep the file's root AXIS2_PLACEMENT_3D frame untouched so the
+             transform is applied exactly once.
           1. Apply ``c_rotation`` to all CARTESIAN_POINTs *and* DIRECTIONs
              (a proper rigid rotation, so the BRep stays valid).
           2. Centre XY / rest Z=0 using the actual solid vertices referenced
@@ -264,8 +266,31 @@ class LcscConverter:
             r"(?P<coords>[^)]*)(?P<tail>\))"
         )
         dir_re = re.compile(
-            r"(#\d+\s*=\s*DIRECTION\s*\(\s*'[^']*'\s*,\s*\()([^)]*)(\))"
+            r"(?P<head>#(?P<id>\d+)\s*=\s*DIRECTION\s*\(\s*'[^']*'\s*,\s*\()"
+            r"(?P<coords>[^)]*)(?P<tail>\))"
         )
+        # EasyEDA / SolidWorks STEP files reference a root AXIS2_PLACEMENT_3D
+        # from the top-level SHAPE_REPRESENTATION.  It is the model's coordinate
+        # frame (identity in EasyEDA exports); its origin and direction entities
+        # must stay untouched.  Baking a transform into both that frame and the
+        # geometry applies the transform twice when the file is loaded: it
+        # doubles the translation and cancels a 180-degree model rotation.
+        shape_rep_re = re.compile(
+            r"#\d+\s*=\s*(?:ADVANCED_BREP_)?SHAPE_REPRESENTATION\s*\(\s*"
+            r"'[^']*'\s*,\s*\(([^)]*)\)"
+        )
+        axis_re = re.compile(
+            r"#(?P<id>\d+)\s*=\s*AXIS2_PLACEMENT_3D\s*\(\s*'[^']*'\s*,\s*"
+            r"#(?P<origin>\d+)\s*,\s*#(?P<z>\d+)\s*,\s*#(?P<x>\d+)\s*\)"
+        )
+        root_ids: set[str] = set()
+        for rep in shape_rep_re.finditer(text):
+            items = set(re.findall(r"#(\d+)", rep.group(1)))
+            for axis in axis_re.finditer(text):
+                if axis.group("id") in items:
+                    root_ids.update(
+                        (axis.group("origin"), axis.group("z"), axis.group("x"))
+                    )
         rx = float(getattr(rotation, "x", 0) or 0)
         ry = float(getattr(rotation, "y", 0) or 0)
         rz = float(getattr(rotation, "z", 0) or 0)
@@ -285,6 +310,8 @@ class LcscConverter:
 
         pts: dict[str, tuple[float, float, float]] = {}
         for match in point_re.finditer(text):
+            if match.group("id") in root_ids:
+                continue
             v = parse_vec(match.group("coords"))
             if v is not None:
                 pts[match.group("id")] = rot(v)
@@ -303,6 +330,8 @@ class LcscConverter:
         oz = -min(zs) + float(getattr(translation, "z", 0) or 0)
 
         def replace_point(match: re.Match[str]) -> str:
+            if match.group("id") in root_ids:
+                return match.group(0)
             v = parse_vec(match.group("coords"))
             if v is None:
                 return match.group(0)
@@ -317,7 +346,9 @@ class LcscConverter:
             )
 
         def replace_dir(match: re.Match[str]) -> str:
-            v = parse_vec(match.group(2))
+            if match.group("id") in root_ids:
+                return match.group(0)
+            v = parse_vec(match.group("coords"))
             if v is None:
                 return match.group(0)
             x, y, z = rot(v)
@@ -326,7 +357,10 @@ class LcscConverter:
                 # STEP requires DIRECTION to be a unit vector; rounding to 9
                 # decimals can perturb its length slightly.
                 x, y, z = x / length, y / length, z / length
-            return f"{match.group(1)}{x:.9f}, {y:.9f}, {z:.9f}{match.group(3)}"
+            return (
+                f"{match.group('head')}{x:.9f}, {y:.9f}, {z:.9f}"
+                f"{match.group('tail')}"
+            )
 
         baked = point_re.sub(replace_point, text)
         if has_rot:

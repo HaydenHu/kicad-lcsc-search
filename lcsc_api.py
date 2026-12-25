@@ -58,14 +58,16 @@ JLCPCB_SEARCH_PATH = (
     "/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList"
 )
 # jlcpcb.com is occasionally unreachable from mainland China (TLS handshake
-# timeouts / 502 through proxies).  cart.jlcpcb.com serves the same public
-# endpoint and stays reachable, so try hosts in order as a fallback.
+# timeouts / 502 through proxies), and each failed host costs a full 20 s
+# connect timeout.  cart.jlcpcb.com serves the same public endpoint and stays
+# reachable, so try it first and keep jlcpcb.com only as a fallback.
 JLCPCB_SEARCH_HOSTS = (
-    "https://jlcpcb.com",
     "https://cart.jlcpcb.com",
+    "https://jlcpcb.com",
 )
-# 立创商城中文站搜索页（服务端渲染，__NEXT_DATA__ 内含人民币价格与国内库存）
-SZLCSC_SEARCH_URL = "https://so.szlcsc.com/global.html"
+# 立创商城中文站搜索 JSON 接口（人民币价格与国内库存）。搜索页本身现在会
+# 跳转到登录页，但这个 POST 接口仍然可以匿名访问。
+SZLCSC_SEARCH_API = "https://so.szlcsc.com/query/product"
 
 # An arbitrary (but stable) anonymous browser identifier expected by the
 # EasyEDA component search endpoint.
@@ -87,6 +89,9 @@ class PartInfo:
     category: str = ""
     stock: int = 0
     price: str = ""
+    price_tiers: list[dict[str, Any]] = field(default_factory=list)
+    price_currency: str = "CNY"
+    pack_qty: int = 0
     part_type: str = ""
     datasheet: str = ""
     url: str = ""
@@ -254,34 +259,72 @@ class LcscApi:
     # Search
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _price_tiers(
+        entries: Any, start_key: str, end_key: str, price_key: str = "productPrice"
+    ) -> list[dict[str, Any]]:
+        """Normalise a vendor price list to sorted ``{start, end, price}`` tiers."""
+        tiers: list[dict[str, Any]] = []
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get(price_key)
+            if value is None:
+                continue
+            try:
+                start = int(float(entry.get(start_key) or 0))
+                end_raw = entry.get(end_key)
+                end = int(float(end_raw)) if end_raw not in (None, "") else None
+                if end is not None and end < 0:
+                    end = None  # -1 means "and above"
+                tiers.append({"start": start, "end": end, "price": float(value)})
+            except (TypeError, ValueError):
+                continue
+        tiers.sort(key=lambda tier: tier["start"])
+        return tiers
+
     def _search_szlcsc_raw(
         self, keyword: str, page: int, page_size: int
     ) -> dict[str, Any]:
-        """Query 立创商城中文站 SSR data (RMB prices, mainland stock).
+        """Query the 立创商城 search JSON API (CNY prices, mainland stock).
 
-        ``so.szlcsc.com/global.html`` embeds the full first-page result set in
-        ``__NEXT_DATA__``: ``productVO.productPriceList[0].productPrice`` is the
-        1-piece CNY price and ``productVO.productId`` is the numeric ID used by
-        ``item.szlcsc.com/<id>.html``.
+        The public search page now redirects anonymous visitors to the login
+        page, but its underlying JSON endpoint still answers POST requests.  It
+        returns ``productRecordList`` entries with ``productPriceList`` (CNY),
+        domestic stock and the numeric ID used by ``item.szlcsc.com/<id>.html``.
         """
-        params = {"k": keyword}
-        if page > 1:
-            params["page"] = str(page)
-        url = SZLCSC_SEARCH_URL + "?" + urllib.parse.urlencode(params)
-        html = self._fetch_html(url, timeout=14)
-        if not html or "__NEXT_DATA__" not in html:
+        payload = json.dumps({
+            "keyword": keyword,
+            "currentPage": page,
+            "pageSize": page_size,
+        }).encode("utf-8")
+        data = self._request_json(
+            SZLCSC_SEARCH_API,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/plain, */*",
+            },
+            referer="https://so.szlcsc.com/global.html?k=" + urllib.parse.quote(keyword),
+            origin="https://so.szlcsc.com",
+            retries=0,
+        )
+        if str(data.get("code")) != "200":
             raise LcscApiError(T("立创商城中文站搜索页不可用"))
-        match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
-        if not match:
+        result = data.get("result")
+        if not isinstance(result, dict):
             raise LcscApiError(T("立创商城中文站搜索数据解析失败"))
-        data = json.loads(match.group(1))
-        page_props = ((data.get("props") or {}).get("pageProps") or {})
-        so_data = page_props.get("soData") or {}
-        search_result = so_data.get("searchResult") or {}
+        search_result = result.get("searchResult")
+        if not isinstance(search_result, dict):
+            search_result = result
         records = search_result.get("productRecordList") or []
         results: list[dict[str, Any]] = []
         for rec in records:
-            pv = rec.get("productVO") or {}
+            if not isinstance(rec, dict):
+                continue
+            pv = rec.get("productVO")
+            if not isinstance(pv, dict):
+                pv = rec
             lcsc = str(pv.get("productCode") or "").strip()
             if not lcsc:
                 continue
@@ -289,37 +332,64 @@ class LcscApi:
             prices = pv.get("productPriceList") or []
             price = prices[0].get("productPrice") if prices else None
             currency = "CNY"
+            tier_source = prices
+            if price is None:
+                rmb_prices = pv.get("productHkRmbPriceList") or []
+                if rmb_prices:
+                    price = rmb_prices[0].get("productPrice")
+                    tier_source = rmb_prices
             if price is None:
                 usd_prices = pv.get("productHkDollerPriceList") or []
                 if usd_prices:
                     price = usd_prices[0].get("productPrice")
                     currency = "USD"
+                    tier_source = usd_prices
+            price_tiers = self._price_tiers(
+                tier_source, "startPurchasedNumber", "endPurchasedNumber"
+            )
+            pack_raw = (
+                pv.get("productMinEncapsulationNumber") or pv.get("minWholeNumber")
+                or pv.get("encapsulationNumber") or pv.get("spNumber") or 0
+            )
+            try:
+                pack_qty = int(float(pack_raw))
+            except (TypeError, ValueError):
+                pack_qty = 0
             image = pv.get("bigImageUrl") or pv.get("breviaryImageUrl") or ""
             thumb = pv.get("breviaryImageUrl") or image
+            param_map = pv.get("paramLinkedMap")
+            if not isinstance(param_map, dict):
+                param_map = {}
+            attributes = [
+                {"name": str(name), "value": str(value)}
+                for name, value in param_map.items()
+                if value not in (None, "")
+            ]
             results.append({
                 "lcsc": lcsc,
                 "component_id": component_id,
                 "name": pv.get("productName") or pv.get("productModel") or "",
                 "model": pv.get("productModel") or "",
-                "brand": pv.get("productGradePlateName") or "",
+                "brand": pv.get("productGradePlateName") or pv.get("lightBrandName") or "",
                 "package": pv.get("encapsulationModel") or "",
                 "category": pv.get("productType") or "",
-                "stock": (rec.get("totalStockNumber") or pv.get("stockNumber")
-                          or pv.get("validStockNumber") or 0),
-                "type": "",
+                "stock": (rec.get("totalStockNumber") or pv.get("totalStockNumber")
+                          or pv.get("stockNumber") or pv.get("validStockNumber") or 0),
+                "type": str(rec.get("smtLabel") or ""),
                 "price": price,
                 "price_currency": currency,
-                "description": pv.get("remark") or "",
+                "price_tiers": price_tiers,
+                "pack_qty": pack_qty,
+                "description": (pv.get("remark") or pv.get("lightProductIntro")
+                                or pv.get("remarkPrefix") or ""),
                 "url": f"https://item.szlcsc.com/{component_id}.html" if component_id else "",
                 "datasheet": "",
-                "attributes": [],
+                "attributes": attributes,
                 "image_url": image,
                 "thumb_url": thumb,
             })
-        pagination = page_props.get("paginationInfo") or {}
-        total = int(pagination.get("total") or search_result.get("totalCount") or len(results))
+        total = int(search_result.get("totalCount") or result.get("totalCount") or len(results))
         return {"total": total, "results": results}
-
     def _search_lcsc_raw(
         self, keyword: str, page: int, page_size: int
     ) -> dict[str, Any]:
@@ -357,6 +427,15 @@ class LcscApi:
         results: list[dict[str, Any]] = []
         for item in page_info.get("list") or []:
             prices = item.get("componentPrices") or []
+            price_tiers = self._price_tiers(prices, "startNumber", "endNumber")
+            pack_raw = (
+                item.get("encapsulationNumber") or item.get("minEncapsulationNumber")
+                or item.get("preMinPurchaseNum") or 0
+            )
+            try:
+                pack_qty = int(float(pack_raw))
+            except (TypeError, ValueError):
+                pack_qty = 0
             # Signed OSS URLs expire quickly.  The big image (900x900) is for
             # the detail preview; the small one (96x96) is for list thumbnails.
             big = (
@@ -385,6 +464,8 @@ class LcscApi:
                 "price": prices[0].get("productPrice") if prices else None,
                 # JLCPCB overseas API quotes in USD; never display it as CNY.
                 "price_currency": "USD",
+                "price_tiers": price_tiers,
+                "pack_qty": pack_qty,
                 "description": item.get("describe", ""),
                 "url": item.get("lcscGoodsUrl", ""),
                 "datasheet": item.get("dataManualUrl", ""),
@@ -465,6 +546,9 @@ class LcscApi:
                 category=str(item.get("category") or ""),
                 stock=int(item.get("stock") or 0),
                 price=(symbol + str(price)) if price is not None else "",
+                price_tiers=list(item.get("price_tiers") or []),
+                price_currency=str(item.get("price_currency") or "CNY"),
+                pack_qty=int(item.get("pack_qty") or 0),
                 part_type=str(item.get("type") or ""),
                 datasheet=str(item.get("datasheet") or ""),
                 url=str(item.get("url") or ""),
@@ -875,6 +959,22 @@ class LcscApi:
             pass
         self._3d_cache[key] = None
         return None
+
+    def has_3d_model(self, part: PartInfo) -> bool:
+        """Return whether EasyEDA metadata references a downloadable 3D model.
+
+        Only the cached CAD metadata is inspected; the OBJ geometry is not
+        downloaded here, so the preview can first show a loading state and then
+        display "no 3D model" immediately for parts without a model.
+        """
+        key = part.key
+        if key in self._3d_cache:
+            return bool(self._3d_cache[key])
+        cad = self.get_cad_data(part)
+        model = Easyeda3dModelImporter(
+            easyeda_cp_cad_data=cad, download_raw_3d_model=False, api=self._api
+        ).output
+        return bool(model and getattr(model, "uuid", ""))
 
     def get_pad_geometry(
         self, part: PartInfo

@@ -53,6 +53,8 @@ from svg_preview import FallbackSvgPanel
 
 PLUGIN_IDENTIFIER = "com.lcsc.kicad.search"
 DEFAULT_LIB_NICKNAME = "LCSC_KICAD"
+SEARCH_HISTORY_LIMIT = 20
+SEARCH_PAGE_SIZE = 20
 
 # Column labels are Simplified Chinese source keys translated via lcsc_i18n.T
 # at render time, so changing the language does not need module reloads.
@@ -70,6 +72,17 @@ COLUMNS = [
 
 def column_title(index: int) -> str:
     return T(COLUMNS[index][0])
+
+
+def format_price_number(value: Any) -> str:
+    """Format a price number without ugly trailing zeros/scientific notation."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value or "")
+    text = f"{number:.8f}".rstrip("0").rstrip(".")
+    return text or "0"
+
 
 THUMB_SIZE = 56
 # 自适应列宽：缩略图列保证容纳 56px 图片，其余列常规保底 44px；
@@ -116,7 +129,6 @@ def compute_column_widths(target: int) -> list[int]:
         idx = max(range(1, n), key=lambda i: widths[i])
         widths[idx] = max(COL_TIGHT_MIN, widths[idx] + diff)
     return widths
-
 
 STOCK_COL = 5
 PRICE_COL = 6
@@ -242,6 +254,65 @@ class SquareGridPanel(wx.Panel):
             cell_panel.Layout()
 
 
+class PriceTierFrame(wx.Frame):
+    """Non-modal window showing the complete price ladder of one part."""
+
+    def __init__(self, parent, part: PartInfo):
+        super().__init__(parent, title=T("价格阶梯"), size=(380, 300))
+        self.SetBackgroundColour(UI_BG)
+        self._panel = wx.Panel(self)
+        self._panel.SetBackgroundColour(UI_BG)
+        self.name_label = wx.StaticText(self._panel, label="")
+        self.name_label.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        self.name_label.SetForegroundColour(UI_ACCENT_DARK)
+        self.list = wx.ListCtrl(
+            self._panel, style=wx.LC_REPORT | wx.BORDER_SUNKEN
+        )
+        self.list.SetBackgroundColour(UI_CARD)
+        self.list.InsertColumn(0, T("梯度"), width=110)
+        self.list.InsertColumn(1, T("售价"), width=120)
+        self.list.InsertColumn(2, T("折合1圆盘"), width=120)
+        self.note = wx.StaticText(self._panel, label="")
+        self.note.SetForegroundColour(UI_MUTED)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(self.name_label, 0, wx.ALL | wx.EXPAND, 8)
+        sizer.Add(self.list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        sizer.Add(self.note, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self._panel.SetSizer(sizer)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+        self.update(part)
+
+    def _on_close(self, event) -> None:
+        self.Hide()
+        event.Veto()
+
+    def update(self, part: PartInfo) -> None:
+        self._part = part
+        self.SetTitle(T("价格阶梯 - {name}").format(name=part.display_name))
+        self.name_label.SetLabel(T("{lcsc} · {model} · {package}").format(
+            lcsc=part.lcsc or "-",
+            model=part.model or part.name or "-",
+            package=part.package or "-",
+        ))
+        tiers = part.price_tiers or []
+        self.list.DeleteAllItems()
+        self.list.Show(bool(tiers))
+        self.note.Show(not tiers)
+        self.note.SetLabel("" if tiers else T("暂无阶梯价格"))
+        symbol = "¥" if part.price_currency == "CNY" else "$"
+        for tier in tiers:
+            price = tier.get("price")
+            if price is None:
+                continue
+            idx = self.list.InsertItem(self.list.GetItemCount(), f"{tier.get('start')}+")
+            self.list.SetItem(idx, 1, f"{symbol}{format_price_number(price)}")
+            if part.pack_qty:
+                pack_price = float(price) * part.pack_qty
+                self.list.SetItem(idx, 2, f"{symbol}{format_price_number(pack_price)}")
+            else:
+                self.list.SetItem(idx, 2, "-")
+        self._panel.Layout()
+
 class LcscSearchFrame(wx.Frame):
     def __init__(self, session: KiCad11Session, settings: dict[str, Any]):
         self.session = session
@@ -268,6 +339,8 @@ class LcscSearchFrame(wx.Frame):
         self._last_col_total = 0
         # 程序化调整 sash 时抑制 sash 事件，避免覆盖用户保存的比例
         self._applying_sash = False
+        # 阶梯价明细窗口（非模态，隐藏后复用）
+        self._price_frame: PriceTierFrame | None = None
 
         base = session.plugin_settings_path or os.path.join(
             os.path.expanduser("~"), "Documents", "KiCad", "11.0", PLUGIN_IDENTIFIER
@@ -280,6 +353,19 @@ class LcscSearchFrame(wx.Frame):
         settings.setdefault("symbol_position", [100.0, 100.0])
         settings.setdefault("source", SOURCE_LCSC)
         settings.setdefault("language", LANG_AUTO)
+        history = settings.get("search_history", [])
+        if not isinstance(history, list):
+            history = []
+        settings["search_history"] = [
+            str(item).strip() for item in history if str(item).strip()
+        ][:SEARCH_HISTORY_LIMIT]
+        try:
+            price_tier_qty = int(settings.get("price_tier_qty", 0))
+        except (TypeError, ValueError):
+            price_tier_qty = 0
+        settings["price_tier_qty"] = max(0, price_tier_qty)
+        settings.pop("price_display", None)
+        settings.pop("price_tiers_shown", None)
         # The language decides both the UI text and the search region/currency
         # (Chinese -> China site/CNY, anything else -> English site/USD).
         set_language(settings.get("language"))
@@ -365,25 +451,41 @@ class LcscSearchFrame(wx.Frame):
         self.source_choice.SetSelection(
             0 if self.settings.get("source", SOURCE_LCSC) == SOURCE_LCSC else 1
         )
-        self.keyword = wx.TextCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.keyword = wx.ComboBox(
+            panel,
+            value="",
+            choices=self._search_history(),
+            style=wx.CB_DROPDOWN | wx.TE_PROCESS_ENTER,
+        )
         self.keyword.SetHint(T("输入 C 编号 / 型号 / 关键字，例如 C25804、STM32F103C8T6、10k 0603"))
+        self.keyword.SetToolTip(T("最近搜索过的关键字"))
         self.keyword.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
         self.search_btn = wx.Button(panel, label=T("搜索"), size=(92, -1))
         self.search_btn.SetBackgroundColour(UI_ACCENT)
         self.search_btn.SetForegroundColour(wx.Colour(255, 255, 255))
         self.search_btn.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         self.prev_btn = wx.Button(panel, label=T("上一页"), size=(72, -1))
+        self.page_choice = wx.ComboBox(
+            panel, value="1", choices=["1"],
+            style=wx.CB_DROPDOWN | wx.CB_READONLY, size=(64, -1),
+        )
+        self.page_choice.SetToolTip(T("选择页码"))
+        self.page_choice.Enable(False)
         self.next_btn = wx.Button(panel, label=T("下一页"), size=(72, -1))
-        self.page_label = wx.StaticText(panel, label=T("第 {page} 页").format(page=1))
+        self.page_label = wx.StaticText(panel, label=T("共 {total} 条").format(total=0))
         self.page_label.SetForegroundColour(UI_MUTED)
         self.settings_btn = wx.Button(panel, label=T("库设置"), size=(72, -1))
 
-        for ctrl in (self.source_choice, self.prev_btn, self.next_btn, self.settings_btn):
+        for ctrl in (
+            self.source_choice, self.prev_btn, self.page_choice, self.next_btn,
+            self.settings_btn,
+        ):
             ctrl.SetFont(wx.Font(9, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
         top.Add(self.source_choice, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         top.Add(self.keyword, 1, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         top.Add(self.search_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         top.Add(self.prev_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
+        top.Add(self.page_choice, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         top.Add(self.next_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         top.Add(self.page_label, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
         top.Add(self.settings_btn, 0, wx.ALL | wx.ALIGN_CENTER_VERTICAL, 6)
@@ -678,6 +780,9 @@ class LcscSearchFrame(wx.Frame):
     def _bind_events(self):
         self.search_btn.Bind(wx.EVT_BUTTON, self._on_search)
         self.keyword.Bind(wx.EVT_TEXT_ENTER, self._on_search)
+        self.keyword.Bind(wx.EVT_COMBOBOX, self._on_history_selected)
+        self.keyword.Bind(wx.EVT_CONTEXT_MENU, self._on_history_menu)
+        self.page_choice.Bind(wx.EVT_COMBOBOX, self._on_page_selected)
         self.prev_btn.Bind(wx.EVT_BUTTON, lambda e: self._goto_page(self._page - 1))
         self.next_btn.Bind(wx.EVT_BUTTON, lambda e: self._goto_page(self._page + 1))
         self.settings_btn.Bind(wx.EVT_BUTTON, self._on_settings)
@@ -685,6 +790,7 @@ class LcscSearchFrame(wx.Frame):
         self.list.Bind(wx.EVT_LIST_ITEM_FOCUSED, self._on_focus)
         self.list.Bind(wx.EVT_LIST_ITEM_DESELECTED, self._on_deselect)
         self.list.Bind(wx.EVT_LIST_COL_CLICK, self._on_col_click)
+        self.list.Bind(wx.EVT_LIST_COL_RIGHT_CLICK, self._on_col_right_click)
         self.place_sch_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_place(CTX_SCHEMATIC))
         self.place_pcb_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_place(CTX_PCB))
         self.save_sym_btn.Bind(wx.EVT_BUTTON, lambda e: self._on_save("symbol"))
@@ -706,11 +812,10 @@ class LcscSearchFrame(wx.Frame):
         nums = re.findall(r"\d+(?:\.\d+)?", str(text).replace(",", ""))
         return float(nums[0]) if nums else float("inf")
 
-    @staticmethod
-    def _sort_value(col: int, part: PartInfo) -> float:
-        """返回某可排序列对应的排序数值。"""
+    def _sort_value(self, col: int, part: PartInfo) -> float:
+        """返回某可排序列对应的排序数值（价格列使用当前选定的阶梯价）。"""
         if col == PRICE_COL:
-            return LcscSearchFrame._price_value(part.price)
+            return LcscSearchFrame._price_value(self._price_cell_text(part))
         if col == STOCK_COL:
             return float(part.stock or 0)
         return 0.0
@@ -739,7 +844,7 @@ class LcscSearchFrame(wx.Frame):
                 self.list.SetItem(idx, 3, p.brand)
                 self.list.SetItem(idx, 4, p.package)
                 self.list.SetItem(idx, 5, str(p.stock) if p.stock else "")
-                self.list.SetItem(idx, 6, p.price)
+                self.list.SetItem(idx, PRICE_COL, self._price_cell_text(p))
                 self.list.SetItem(idx, 7, p.part_type or p.category)
         finally:
             self._suppress_select = False
@@ -814,11 +919,31 @@ class LcscSearchFrame(wx.Frame):
             if self.session.is_open(CTX_PCB) else T("请先在 KiCad 中打开 PCB 编辑器")
         )
 
+    def _page_count(self) -> int:
+        return max(
+            1,
+            (int(self._total or 0) + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE,
+        )
+
+    def _build_page_choice(self, total: int) -> None:
+        pages = max(1, (int(total or 0) + SEARCH_PAGE_SIZE - 1) // SEARCH_PAGE_SIZE)
+        self._page = min(max(self._page, 1), pages)
+        self.page_choice.SetItems([str(i) for i in range(1, pages + 1)])
+        self.page_choice.SetSelection(self._page - 1)
+        self.page_choice.Enable(pages > 1 and not self._busy)
+
+    def _on_page_selected(self, event) -> None:
+        value = event.GetString().strip()
+        if value.isdigit():
+            self._goto_page(int(value))
+        event.Skip()
+
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self._busy = busy
         self.search_btn.Enable(not busy)
         self.prev_btn.Enable(not busy and self._page > 1)
-        self.next_btn.Enable(not busy and (self._total == 0 or self._page * 20 < self._total))
+        self.page_choice.Enable(not busy and self._page_count() > 1)
+        self.next_btn.Enable(not busy and self._page < self._page_count())
         if message:
             self._status(message)
         self._update_context()
@@ -836,13 +961,17 @@ class LcscSearchFrame(wx.Frame):
 
     def _show_info(self, part: PartInfo, message: str = "") -> None:
         source = T("立创商城") if part.source == SOURCE_LCSC else T("立创EDA 库")
+        price_text = self._price_cell_text(part)
+        quantity = self._price_tier_qty()
+        if quantity > 0 and price_text:
+            price_text = f"{price_text} ({quantity}+)"
         lines = [
             T("C 编号: {lcsc}    来源: {source}").format(lcsc=part.lcsc or "-", source=source),
             T("型号: {model}    品牌: {brand}").format(
                 model=part.display_name, brand=part.brand or "-"
             ),
             T("封装: {package}    库存: {stock}    价格: {price}").format(
-                package=part.package or "-", stock=part.stock or "-", price=part.price or "-"
+                package=part.package or "-", stock=part.stock or "-", price=price_text or "-"
             ),
         ]
         if part.datasheet_url:
@@ -959,6 +1088,55 @@ class LcscSearchFrame(wx.Frame):
     # Search & preview
     # ------------------------------------------------------------------
 
+    def _search_history(self) -> list[str]:
+        history = self.settings.get("search_history")
+        if not isinstance(history, list):
+            return []
+        return [str(item).strip() for item in history if str(item).strip()]
+
+    def _record_search(self, keyword: str) -> None:
+        keyword = keyword.strip()
+        if not keyword:
+            return
+        history = [keyword] + [
+            item for item in self._search_history() if item != keyword
+        ]
+        self.settings["search_history"] = history[:SEARCH_HISTORY_LIMIT]
+        self._refresh_history_choices()
+
+    def _refresh_history_choices(self) -> None:
+        current = self.keyword.GetValue()
+        self.keyword.SetItems(self._search_history())
+        if current:
+            self.keyword.SetValue(current)
+
+    def _on_history_selected(self, event) -> None:
+        keyword = event.GetString().strip()
+        if keyword:
+            self.keyword.SetValue(keyword)
+            self._on_search()
+        event.Skip()
+
+    def _on_history_menu(self, _event=None) -> None:
+        # Right-click the search box to clear the saved search history.
+        menu = wx.Menu()
+        if self._search_history():
+            clear_item = menu.Append(wx.ID_ANY, T("清除搜索历史"))
+            menu.Bind(
+                wx.EVT_MENU, lambda _e: self._clear_search_history(), clear_item
+            )
+        else:
+            item = menu.Append(wx.ID_ANY, T("暂无搜索历史"))
+            item.Enable(False)
+        self.keyword.PopupMenu(menu)
+        menu.Destroy()
+
+    def _clear_search_history(self) -> None:
+        self.settings["search_history"] = []
+        self._refresh_history_choices()
+        self._save_settings()
+        self._status(T("搜索历史已清除"))
+
     def _on_search(self, _event=None):
         kw = self.keyword.GetValue().strip()
         if not kw:
@@ -967,6 +1145,7 @@ class LcscSearchFrame(wx.Frame):
                 wx.OK | wx.ICON_INFORMATION,
             )
             return
+        self._record_search(kw)
         self._page = 1
         self._do_search(kw)
 
@@ -991,10 +1170,12 @@ class LcscSearchFrame(wx.Frame):
                     # Region + currency follow the active language:
                     # Chinese -> China site/CNY, other languages -> English site/USD.
                     parts, total = self.api.search_lcsc(
-                        kw, self._page, 20, chinese=is_chinese()
+                        kw, self._page, SEARCH_PAGE_SIZE, chinese=is_chinese()
                     )
                 else:
-                    parts, total = self.api.search_easyeda(kw, self._page, 20)
+                    parts, total = self.api.search_easyeda(
+                        kw, self._page, SEARCH_PAGE_SIZE
+                    )
                 wx.CallAfter(self._search_done, token, parts, total, None)
             except Exception as exc:
                 wx.CallAfter(self._search_done, token, [], 0, exc)
@@ -1004,12 +1185,12 @@ class LcscSearchFrame(wx.Frame):
     def _search_done(self, token: int, parts: list[PartInfo], total: int, err: Exception | None):
         if token != self._search_token:
             return
-        self._set_busy(False)
         self.parts = parts
         self._total = total
         self.selected = None
         self._sort_col = None  # 新搜索重置排序状态
         self._sort_asc = True
+        self._set_busy(False)
         self._refresh_list()
         # 列标题只是装饰：任何 wx 版本差异导致的异常都不能阻断缩略图/预览加载。
         try:
@@ -1017,9 +1198,8 @@ class LcscSearchFrame(wx.Frame):
         except Exception:
             pass
         try:
-            self.page_label.SetLabel(
-                T("第 {page} 页 / 共 {total} 条").format(page=self._page, total=total)
-            )
+            self._build_page_choice(total)
+            self.page_label.SetLabel(T("共 {total} 条").format(total=total))
         except Exception:
             pass
         if err:
@@ -1172,6 +1352,180 @@ class LcscSearchFrame(wx.Frame):
             self._status(T("{name}已按{order}排列。").format(name=name, order=order))
         event.Skip()
 
+    def _tier_price(self, part: PartInfo, quantity: int) -> float | None:
+        """Unit price at *quantity* (the tier whose start is the largest <= it)."""
+        tiers = part.price_tiers or []
+        if quantity <= 0 or not tiers:
+            return None
+        chosen: float | None = None
+        for tier in tiers:
+            price = tier.get("price")
+            if price is None:
+                continue
+            try:
+                start = int(tier.get("start") or 0)
+            except (TypeError, ValueError):
+                start = 0
+            if start <= quantity:
+                try:
+                    chosen = float(price)
+                except (TypeError, ValueError):
+                    continue
+            else:
+                break
+        if chosen is None:
+            try:
+                first = tiers[0].get("price")
+                chosen = float(first) if first is not None else None
+            except (TypeError, ValueError):
+                chosen = None
+        return chosen
+
+    def _price_tier_qty(self) -> int:
+        try:
+            return max(0, int(self.settings.get("price_tier_qty") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _price_cell_text(self, part: PartInfo) -> str:
+        """Text shown in the price column (one chosen tier, not a summary)."""
+        quantity = self._price_tier_qty()
+        if quantity > 0:
+            price = self._tier_price(part, quantity)
+            if price is not None:
+                symbol = "¥" if part.price_currency == "CNY" else "$"
+                return f"{symbol}{format_price_number(price)}"
+        return part.price
+
+    def _refresh_price_cells(self) -> None:
+        for index, part in enumerate(self.parts):
+            self.list.SetItem(index, PRICE_COL, self._price_cell_text(part))
+
+    def _tier_quantities(self) -> list[int]:
+        """Tier thresholds for the menu (selected part, else current results)."""
+        part = self.selected
+        parts = [part] if part is not None else self.parts
+        quantities: set[int] = set()
+        for item in parts:
+            for tier in item.price_tiers or []:
+                try:
+                    start = int(tier.get("start") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if start > 0:
+                    quantities.add(start)
+        current = self._price_tier_qty()
+        if current > 0:
+            quantities.add(current)
+        return sorted(quantities)
+
+    def _resort_parts(self) -> None:
+        if self._sort_col is None:
+            return
+        selected_keys = {p.key for p in self._selected_parts()}
+        self.parts.sort(
+            key=lambda p: self._sort_value(self._sort_col, p),
+            reverse=not self._sort_asc,
+        )
+        self._refresh_list()
+        self._set_sort_headers()
+        self._suppress_select = True
+        try:
+            for i, p in enumerate(self.parts):
+                if p.key in selected_keys:
+                    self.list.Select(i)
+        finally:
+            self._suppress_select = False
+
+    def _set_price_tier_qty(self, quantity: int) -> None:
+        quantity = max(0, int(quantity))
+        if self._price_tier_qty() == quantity:
+            return
+        self.settings["price_tier_qty"] = quantity
+        self._save_settings()
+        self._refresh_price_cells()
+        if self.selected is not None:
+            try:
+                self._show_info(self.selected)
+            except Exception:
+                pass
+        if self._sort_col == PRICE_COL:
+            self._resort_parts()
+        try:
+            if quantity > 0:
+                self._status(T("价格已按 {qty}+ 阶梯显示").format(qty=quantity))
+            else:
+                self._status(T("价格已按首档显示"))
+        except Exception:
+            pass
+
+    def _ask_price_tier_qty(self, _event=None) -> None:
+        current = self._price_tier_qty() or 1
+        dlg = wx.NumberEntryDialog(
+            self,
+            T("输入要显示的价格数量（按该数量匹配阶梯价）"),
+            T("数量"),
+            T("自定义阶梯数量"),
+            current,
+            1,
+            100000000,
+        )
+        if dlg.ShowModal() == wx.ID_OK:
+            try:
+                quantity = int(dlg.GetValue())
+            except (TypeError, ValueError):
+                quantity = 0
+            if quantity > 0:
+                self._set_price_tier_qty(quantity)
+        dlg.Destroy()
+
+    def _on_col_right_click(self, event) -> None:
+        try:
+            col = event.GetColumn()
+        except Exception:
+            col = -1
+        if col == PRICE_COL:
+            self._show_price_menu()
+            return
+        event.Skip()
+
+    def _show_price_menu(self) -> None:
+        menu = wx.Menu()
+        quantities_menu = wx.Menu()
+        current = self._price_tier_qty()
+        item = quantities_menu.AppendRadioItem(wx.ID_ANY, T("首档价"))
+        item.Check(current == 0)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._set_price_tier_qty(0), item)
+        for quantity in self._tier_quantities():
+            item = quantities_menu.AppendRadioItem(wx.ID_ANY, f"{quantity}+")
+            item.Check(current == quantity)
+            menu.Bind(
+                wx.EVT_MENU,
+                lambda _e, value=quantity: self._set_price_tier_qty(value),
+                item,
+            )
+        menu.AppendSubMenu(quantities_menu, T("阶梯数量"))
+        item = menu.Append(wx.ID_ANY, T("自定义阶梯数量..."))
+        menu.Bind(wx.EVT_MENU, self._ask_price_tier_qty, item)
+        menu.AppendSeparator()
+        item = menu.Append(wx.ID_ANY, T("查看所选元件阶梯价"))
+        item.Enable(self.selected is not None)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._show_price_tiers(), item)
+        pos = self.list.ScreenToClient(wx.GetMousePosition())
+        self.list.PopupMenu(menu, pos)
+        menu.Destroy()
+
+    def _show_price_tiers(self, _event=None) -> None:
+        part = self.selected
+        if part is None:
+            return
+        if self._price_frame is None:
+            self._price_frame = PriceTierFrame(self, part)
+        else:
+            self._price_frame.update(part)
+        self._price_frame.Show()
+        self._price_frame.Raise()
+
     def _clear_previews(self):
         self.photo_view.clear()
         self._show_svg(self.sym_view, "")
@@ -1180,6 +1534,11 @@ class LcscSearchFrame(wx.Frame):
 
     def _load_preview(self, part: PartInfo):
         self.selected = part
+        if self._price_frame is not None:
+            try:
+                self._price_frame.update(part)
+            except Exception:
+                pass
         self._show_info(part, T("正在加载预览与库条目 ..."))
         self._clear_previews()
         self._update_context()
@@ -1240,7 +1599,9 @@ class LcscSearchFrame(wx.Frame):
 
     def _load_3d(self, part: PartInfo):
         token = self._preview_token
-        self.model3d_view.clear()
+        # The panel starts in a waiting state; once the CAD metadata is read it
+        # either keeps waiting for the OBJ download or switches to "no model".
+        self.model3d_view.set_loading()
 
         def work():
             obj = None
@@ -1249,13 +1610,19 @@ class LcscSearchFrame(wx.Frame):
             rotation = (0.0, 0.0, 0.0)
             err: Exception | None = None
             try:
+                if not self.api.has_3d_model(part):
+                    wx.CallAfter(
+                        self._3d_done, token, part, None, pads, offset, rotation, None
+                    )
+                    return
                 obj = self.api.get_3d_model_obj(part)
             except Exception as exc:
                 err = exc
-            try:
-                pads, offset, rotation = self.api.get_pad_geometry(part)
-            except Exception:
-                pass
+            if obj:
+                try:
+                    pads, offset, rotation = self.api.get_pad_geometry(part)
+                except Exception:
+                    pass
             wx.CallAfter(
                 self._3d_done, token, part, obj, pads, offset, rotation, err
             )
@@ -1271,15 +1638,16 @@ class LcscSearchFrame(wx.Frame):
             return
         if obj:
             self.model3d_view.set_model(obj, pads, offset, rotation)
+            return
+        if err is not None:
+            self.model3d_view.set_error()
+            note = T("3D 模型加载失败: {err}").format(err=err)
         else:
-            self.model3d_view.clear()
-            note = (
-                T("该元件暂无 3D 模型") if not err
-                else T("3D 模型加载失败: {err}").format(err=err)
-            )
-            cur = self.info.GetValue()
-            if note not in cur:
-                self._show_info(part, note)
+            self.model3d_view.set_no_model()
+            note = T("该元件暂无 3D 模型")
+        cur = self.info.GetValue()
+        if note not in cur:
+            self._show_info(part, note)
 
     # ------------------------------------------------------------------
     # Actions (all executed in background threads to keep the UI responsive)

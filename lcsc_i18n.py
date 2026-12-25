@@ -18,7 +18,7 @@ import locale
 import os
 import sys
 
-PLUGIN_VERSION = "1.4.1"
+PLUGIN_VERSION = "1.5.1"
 
 LANG_AUTO = "auto"
 LANG_ZH = "zh_CN"
@@ -158,6 +158,12 @@ _EN: dict[str, str] = {
     "立创EDA 器件库": "EasyEDA Library",
     "输入 C 编号 / 型号 / 关键字，例如 C25804、STM32F103C8T6、10k 0603": "Enter LCSC # / part number / keyword, e.g. C25804, STM32F103C8T6, 10k 0603",
     "搜索": "Search",
+    "选择页码": "Select page",
+    "共 {total} 条": "{total} results",
+    "最近搜索过的关键字": "Recent searches",
+    "暂无搜索历史": "No search history",
+    "清除搜索历史": "Clear search history",
+    "搜索历史已清除": "Search history cleared",
     "上一页": "Prev",
     "下一页": "Next",
     "第 {page} 页": "Page {page}",
@@ -172,6 +178,23 @@ _EN: dict[str, str] = {
     "封装预览": "Footprint",
     "双击放大到整个预览区，再次双击还原": "Double-click to maximize; double-click again to restore",
     "暂无 3D 模型": "No 3D model",
+    "价格阶梯": "Price tiers",
+    "价格阶梯 - {name}": "Price tiers - {name}",
+    "梯度": "Qty",
+    "售价": "Unit price",
+    "折合1圆盘": "Per reel",
+    "暂无阶梯价格": "No price tiers available",
+    "阶梯数量": "Tier quantity",
+    "首档价": "First tier",
+    "自定义阶梯数量...": "Custom quantity...",
+    "自定义阶梯数量": "Custom tier quantity",
+    "输入要显示的价格数量（按该数量匹配阶梯价）": "Enter the quantity to price at (matches the tier covering it)",
+    "数量": "Quantity",
+    "价格已按 {qty}+ 阶梯显示": "Price shown at {qty}+",
+    "价格已按首档显示": "Price shown at the first tier",
+    "查看所选元件阶梯价": "View selected part's price tiers",
+    "正在加载 3D 模型 ...": "Loading 3D model ...",
+    "3D 模型加载失败": "3D model failed to load",
     "该元件暂无实物照片": "No product photo available",
     # Buttons
     "放置到原理图": "Place in Schematic",

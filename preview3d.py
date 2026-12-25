@@ -477,6 +477,8 @@ class Preview3DPanel(_PanelBase):
     def __init__(self, parent):
         super().__init__(parent, style=wx.BORDER_SUNKEN)
         self.triangles: list[Triangle] = []
+        # "none" (no model), "loading", "error" or "ready" (triangles painted).
+        self._state = "none"
         self.yaw = 35.0
         self.pitch = -28.0
         self.zoom = 1.0
@@ -502,11 +504,31 @@ class Preview3DPanel(_PanelBase):
         self.triangles = parse_easyeda_obj(
             obj_text, pads, model_offset, model_rotation
         )
+        self._state = "ready" if self.triangles else "error"
         self.zoom = 1.0
+        self.Refresh()
+
+    def set_loading(self) -> None:
+        """Show a waiting placeholder while the 3D model is being fetched."""
+        self.triangles = []
+        self._state = "loading"
+        self.Refresh()
+
+    def set_no_model(self) -> None:
+        """Show the no-model message when the part has no 3D model."""
+        self.triangles = []
+        self._state = "none"
+        self.Refresh()
+
+    def set_error(self) -> None:
+        """Show that the part's 3D model exists but could not be loaded."""
+        self.triangles = []
+        self._state = "error"
         self.Refresh()
 
     def clear(self) -> None:
         self.triangles = []
+        self._state = "none"
         self.Refresh()
 
     @property
@@ -567,7 +589,12 @@ class Preview3DPanel(_PanelBase):
         if not self.triangles or w < 20 or h < 20:
             dc.SetTextForeground(wx.Colour(140, 152, 168))
             dc.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
-            text = T("暂无 3D 模型")
+            if self._state == "loading":
+                text = T("正在加载 3D 模型 ...")
+            elif self._state == "error":
+                text = T("3D 模型加载失败")
+            else:
+                text = T("暂无 3D 模型")
             tw, th = dc.GetTextExtent(text)
             dc.DrawText(text, ((w - tw) // 2, (h - th) // 2))
             return
