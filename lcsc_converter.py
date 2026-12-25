@@ -68,6 +68,17 @@ def _safe_filename(name: str) -> str:
     return name or "LCSC_PART"
 
 
+def _kicad_symbol_name(name: str) -> str:
+    """Mirror easyeda2kicad's ``sanitize_fields`` for symbol entry names.
+
+    ``KiSymbol.export()`` writes ``(symbol "<sanitized>")`` into the library,
+    while the exporter's ``save_to_lib`` uses the raw ``info.name`` for lookup.
+    Normalising the name before export keeps the written entry, duplicate
+    detection and the LIB_ID used for placement identical.
+    """
+    return name.strip().replace(" ", "").replace("/", "_").replace(":", "_")
+
+
 def ensure_symbol_lib(path: str) -> None:
     """Create a fresh KiCad 11 .kicad_sym file if it does not exist yet."""
     p = Path(path)
@@ -177,6 +188,7 @@ class LcscConverter:
         return fields
 
     def _symbol_in_lib(self, name: str) -> bool:
+        name = _kicad_symbol_name(name)
         try:
             with open(self.symbol_lib_path, "r", encoding="utf-8") as fh:
                 return f'(symbol "{name}"' in fh.read()
@@ -295,7 +307,9 @@ class LcscConverter:
             model_name = ""
             if symbol:
                 try:
-                    sym_name = EasyedaSymbolImporter(easyeda_cp_cad_data=cad).get_symbol().info.name
+                    sym_name = _kicad_symbol_name(
+                        EasyedaSymbolImporter(easyeda_cp_cad_data=cad).get_symbol().info.name
+                    )
                 except Exception:
                     sym_name = ""
             fp_data = None
@@ -333,6 +347,7 @@ class LcscConverter:
         if symbol:
             ensure_symbol_lib(self.symbol_lib_path)
             ee_sym = EasyedaSymbolImporter(easyeda_cp_cad_data=cad).get_symbol()
+            ee_sym.info.name = _kicad_symbol_name(ee_sym.info.name)
             exporter = ExporterSymbolKicad(
                 symbol=ee_sym,
                 lib_path=self.symbol_lib_path,

@@ -25,7 +25,7 @@
 
 ### 方式一：插件管理器（推荐）
 
-1. 从 [Releases](https://github.com/HaydenHu/kicad-lcsc-search/releases/latest) 下载最新版 `kicad-lcsc-search-1.0.7-pcm.zip`
+1. 从 [Releases](https://github.com/HaydenHu/kicad-lcsc-search/releases/latest) 下载最新版 `kicad-lcsc-search-1.0.8-pcm.zip`
 2. KiCad → 工具 → 插件和内容管理器 → 从文件安装 → 选择该 zip
 3. **完全退出并重启 KiCad**（重要：首次安装或升级后，KiCad 需要重启才会加载插件写入的全局库表，否则放置时可能报 `symbol 'LCSC_KICAD:xxx' not found`）
 

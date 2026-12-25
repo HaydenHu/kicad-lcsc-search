@@ -255,19 +255,31 @@ class KiCad11Session:
         self, sch, lib_id: str, pos: Vector2, kwargs: dict[str, Any]
     ) -> Any:
         nickname = lib_id.partition(":")[0]
+        # easyeda2kicad strips spaces and maps '/' ':' to '_' when writing the
+        # .kicad_sym entry.  Older libraries may still be queried with the raw
+        # EasyEDA name, so try the cleaned LIB_ID as a compatibility fallback.
+        candidates = [lib_id]
+        if ":" in lib_id:
+            nick, _, entry = lib_id.partition(":")
+            cleaned = entry.strip().replace(" ", "").replace("/", "_").replace(":", "_")
+            if cleaned and cleaned != entry:
+                candidates.append(f"{nick}:{cleaned}")
         last_exc: Exception | None = None
-        for attempt in range(3):
-            if attempt > 0:
-                self.reload_library(nickname, True)
-            if ":" in lib_id:
-                self._wait_library_loaded(nickname, True, timeout=5.0)
-            try:
-                return sch.place_symbol_from_library(lib_id, pos, **kwargs)
-            except Exception as exc:
-                last_exc = exc
-                if "not found" not in str(exc).lower():
-                    raise
-                time.sleep(0.3)
+        for idx, candidate in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
+            for attempt in range(3 if is_last else 1):
+                if attempt > 0:
+                    self.reload_library(nickname, True)
+                if ":" in candidate:
+                    self._wait_library_loaded(nickname, True, timeout=5.0)
+                try:
+                    return sch.place_symbol_from_library(candidate, pos, **kwargs)
+                except Exception as exc:
+                    last_exc = exc
+                    if "not found" not in str(exc).lower():
+                        raise
+                    if is_last:
+                        time.sleep(0.3)
         assert last_exc is not None
         raise last_exc
 
