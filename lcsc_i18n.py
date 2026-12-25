@@ -18,7 +18,7 @@ import locale
 import os
 import sys
 
-PLUGIN_VERSION = "1.6.1"
+PLUGIN_VERSION = "1.6.2"
 
 LANG_AUTO = "auto"
 LANG_ZH = "zh_CN"
@@ -333,6 +333,7 @@ _EN: dict[str, str] = {
     "空响应": "empty response",
     # JLC / LCSC SMT production file export
     "导出生产文件": "Export Production Files",
+    "找不到当前工程目录，无法确定默认导出位置。请先保存工程后再导出。": "Cannot find the project directory for the default export location. Please save the project before exporting.",
     "导出立创 SMT 生产文件（BOM + 坐标文件）": "Export JLC SMT production files (BOM + CPL)",
     "选择生产文件输出目录": "Choose output folder for production files",
     "当前 PCB 没有可导出的元件。": "No footprints found on the current PCB.",

@@ -1903,23 +1903,18 @@ class LcscSearchFrame(wx.Frame):
                 wx.OK | wx.ICON_INFORMATION,
             )
             return
-        default_dir = ""
         try:
-            from lcsc_export import default_output_dir
-            default_dir = default_output_dir(self.session)
+            from lcsc_export import default_output_dir, export_jlc_smt
+            target = default_output_dir(self.session)
         except Exception:
-            default_dir = ""
-        if not default_dir or not os.path.isdir(default_dir):
-            default_dir = os.path.expanduser("~")
-        with wx.DirDialog(
-            self, T("选择生产文件输出目录"), defaultPath=default_dir,
-            style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST,
-        ) as dlg:
-            if dlg.ShowModal() != wx.ID_OK:
-                return
-            target = dlg.GetPath()
+            target = ""
+        if not target:
+            wx.MessageBox(
+                T("找不到当前工程目录，无法确定默认导出位置。请先保存工程后再导出。"), caption("提示"),
+                wx.OK | wx.ICON_INFORMATION,
+            )
+            return
         try:
-            from lcsc_export import export_jlc_smt
             result = export_jlc_smt(self.session, target)
         except Exception as exc:
             wx.MessageBox(
