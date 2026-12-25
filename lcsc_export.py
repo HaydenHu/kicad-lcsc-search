@@ -218,16 +218,65 @@ def _write_csv(path: str, header: list[str], rows: list[list[Any]]) -> None:
         writer.writerows(rows)
 
 
-def default_output_dir(session: Any) -> str:
-    """Default export folder: ``<project root>/JLC`` (created if missing)."""
-    project_dir = ""
+def _project_file(session: Any) -> str:
+    """Best-effort lookup of the current project / board file path."""
+    # ``project_path`` is a property on the IPC session wrapper, but tolerate a
+    # method as well in case the wrapper changes.
     try:
-        project = _safe_str(session.project_path())
-        if project:
-            project_dir = os.path.dirname(project)
+        value = getattr(session, "project_path", "")
+        if callable(value):
+            value = value()
+        value = _safe_str(value)
+        if value:
+            return value
     except Exception:
         pass
-    if not project_dir or not os.path.isdir(project_dir):
+    board = None
+    try:
+        board = session.get_board()
+    except Exception:
+        pass
+    if board is not None:
+        try:
+            value = _safe_str(getattr(board, "document", None).board_filename)
+            if value:
+                return value
+        except Exception:
+            pass
+        try:
+            value = _safe_str(board.name)
+            if value:
+                return value
+        except Exception:
+            pass
+        try:
+            value = _safe_str(board.get_project().path)
+            if value:
+                return value
+        except Exception:
+            pass
+    return ""
+
+
+def _project_root(session: Any) -> str:
+    path = _project_file(session)
+    if not path:
+        return ""
+    if path.lower().endswith((".kicad_pro", ".kicad_pcb", ".kicad_sch")) or os.path.isfile(path):
+        root = os.path.dirname(path)
+    else:
+        root = path
+    if not os.path.isdir(root):
+        parent = os.path.dirname(root)
+        if os.path.isdir(parent):
+            root = parent
+    return root if os.path.isdir(root) else ""
+
+
+def default_output_dir(session: Any) -> str:
+    """Default export folder: ``<project root>/JLC`` (created if missing)."""
+    project_dir = _project_root(session)
+    if not project_dir:
         return ""
     target = os.path.join(project_dir, "JLC")
     try:
@@ -242,11 +291,8 @@ def export_jlc_smt(session: Any, output_dir: str, prefix: str = "") -> ExportRes
     parts, skipped = collect_smt_parts(session)
     os.makedirs(output_dir, exist_ok=True)
     if not prefix:
-        try:
-            project = _safe_str(session.project_path())
-            prefix = os.path.splitext(os.path.basename(project))[0] if project else ""
-        except Exception:
-            prefix = ""
+        project = _project_file(session)
+        prefix = os.path.splitext(os.path.basename(project))[0] if project else ""
     prefix = prefix or "LCSC_PCB"
 
     result = ExportResult(

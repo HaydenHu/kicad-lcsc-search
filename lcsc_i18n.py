@@ -18,7 +18,7 @@ import locale
 import os
 import sys
 
-PLUGIN_VERSION = "1.6.2"
+PLUGIN_VERSION = "1.6.3"
 
 LANG_AUTO = "auto"
 LANG_ZH = "zh_CN"
