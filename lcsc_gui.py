@@ -1795,6 +1795,14 @@ class LcscSearchFrame(wx.Frame):
                     "若提示找不到 LCSC_KICAD 库中的符号/封装，请完全退出并重启 KiCad 11："
                     "首次安装本插件或更新库表后，KiCad 需要重启才会加载新的全局库表。"
                 )
+                # A library-root / nickname change writes into a new folder while
+                # the global table row still points at the old one.
+                if "旧库路径" in detail:
+                    hint += "\n\n" + T(
+                        "若在刚修改「KiCad 库根目录」或库昵称后出现此错误，元件需重新生成："
+                        "在插件中对该元件点一次「保存」或重新放置，让其写入新库目录，"
+                        "再完全退出并重启 KiCad 11 加载新的全局库表。"
+                    )
             wx.MessageBox(
                 f"{detail}\n\n{hint}",
                 caption("放置失败"), wx.OK | wx.ICON_ERROR,
@@ -2068,6 +2076,16 @@ class LcscSearchFrame(wx.Frame):
                     new_lang = set_language(new_lang_setting)
                     self._save_settings()
                     self._prepared.clear()
+                    # The library table rows registered with KiCad point at the
+                    # old paths; force re-registration under the new root.
+                    try:
+                        self.session.invalidate_libraries()
+                    except Exception:
+                        pass
+                    self._status(T(
+                        "库目录已更新：旧元件需重新「保存」生成到新目录，"
+                        "并完全退出重启 KiCad 11 后加载新库表。"
+                    ))
                     reopen = new_lang != old_lang
                 except ValueError:
                     wx.MessageBox(

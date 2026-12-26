@@ -18,7 +18,7 @@ import locale
 import os
 import sys
 
-PLUGIN_VERSION = "1.7.1"
+PLUGIN_VERSION = "1.7.2"
 
 LANG_AUTO = "auto"
 LANG_ZH = "zh_CN"
@@ -269,6 +269,8 @@ _EN: dict[str, str] = {
     "放置失败": "Placement Failed",
     "请确认 KiCad API 已启用，且当前没有正在进行的交互放置（按 Esc 取消）。": "Make sure the KiCad API is enabled and no interactive placement is already in progress (press Esc to cancel).",
     "若提示找不到 LCSC_KICAD 库中的符号/封装，请完全退出并重启 KiCad 11：首次安装本插件或更新库表后，KiCad 需要重启才会加载新的全局库表。": "If KiCad reports that a symbol/footprint in the LCSC_KICAD library was not found, fully exit and restart KiCad 11: after installing this plugin or updating library tables, KiCad must restart to load the new global library tables.",
+    "若在刚修改「KiCad 库根目录」或库昵称后出现此错误，元件需重新生成：在插件中对该元件点一次「保存」或重新放置，让其写入新库目录，再完全退出并重启 KiCad 11 加载新的全局库表。": "If this error appears right after changing the 'KiCad library root folder' or library nickname, the part must be regenerated: click Save once for that part in the plugin (or place it again) so it is written into the new library folder, then fully exit and restart KiCad 11 to load the new global library table.",
+    "库目录已更新：旧元件需重新「保存」生成到新目录，并完全退出重启 KiCad 11 后加载新库表。": "Library folder updated: existing parts must be saved again to regenerate them in the new folder, and KiCad 11 must be fully restarted to load the new library table.",
     "已保存到 KiCad 库": "Saved to KiCad libraries",
     "所选元件没有可用的商城页面链接。": "No shop page link is available for the selected part(s).",
     "正在获取数据手册链接 ...": "Resolving datasheet links ...",

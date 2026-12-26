@@ -69,6 +69,10 @@ class KiCad11Session:
                 self._open_docs[name] = []
         self.version = self._safe_version()
 
+    def invalidate_libraries(self) -> None:
+        """Forget every registered library row (call after the library root changes)."""
+        self._registered_libs.clear()
+
     def _safe_version(self) -> str:
         try:
             return str(self.kicad.get_version())
@@ -247,6 +251,59 @@ class KiCad11Session:
         status = self._client.send(cmd, library_types_pb2.LibraryCommandStatus)
         return status.code
 
+    def _library_table_uri(self, nickname: str, is_symbol: bool) -> str:
+        """URI the global library table currently points at, or "" when absent."""
+        cmd = library_commands_pb2.GetLibraryTable()
+        cmd.type = library_types_pb2.LT_SYMBOL if is_symbol else library_types_pb2.LT_FOOTPRINT
+        cmd.scope = library_types_pb2.LTS_GLOBAL
+        try:
+            resp = self._client.send(cmd, library_commands_pb2.LibraryTableResponse)
+        except Exception:
+            return ""
+        rows = getattr(resp, "rows", None) or getattr(resp, "entries", [])
+        for entry in rows:
+            if entry.nickname == nickname:
+                return entry.uri or ""
+        return ""
+
+    def _raise_missing_entry(
+        self, exc: Exception, nickname: str, is_symbol: bool, candidates: list[str]
+    ) -> None:
+        """Re-raise *exc* with an actionable hint when a library entry is missing.
+
+        After the user changes the library root, the global table row still
+        points at the old .kicad_sym/.pretty and the new file contains the
+        freshly generated entry.  Detect that and say so instead of a bare
+        'not found' error.
+        """
+        try:
+            uri = self._library_table_uri(nickname, is_symbol)
+            if uri:
+                from lcsc_converter import LcscConverter
+
+                probe = LcscConverter(None, os.path.dirname(uri) or ".", nickname)
+                for candidate in candidates:
+                    entry_name = candidate.partition(":")[2]
+                    if not entry_name:
+                        continue
+                    has = (
+                        probe._symbol_in_lib(entry_name)
+                        if is_symbol
+                        else probe._footprint_exists(entry_name)
+                    )
+                    if has:
+                        raise RuntimeError(
+                            f"{exc}\n"
+                            f"(库表 {nickname} 仍指向旧库路径 {uri}，该路径下没有 "
+                            f"{entry_name}；请完全退出并重启 KiCad 11 加载新库表，"
+                            "或在插件设置中检查库根目录)"
+                        ) from exc
+        except RuntimeError as enriched:
+            raise
+        except Exception:
+            pass
+        raise exc
+
     # ------------------------------------------------------------------
     # Placement
     # ------------------------------------------------------------------
@@ -281,7 +338,7 @@ class KiCad11Session:
                     if is_last:
                         time.sleep(0.3)
         assert last_exc is not None
-        raise last_exc
+        self._raise_missing_entry(last_exc, nickname, True, candidates)
 
     def place_symbol(
         self, lib_id: str, position_mm: tuple[float, float] = (100.0, 100.0),
@@ -365,7 +422,7 @@ class KiCad11Session:
                     raise
                 time.sleep(0.3)
         assert last_exc is not None
-        raise last_exc
+        self._raise_missing_entry(last_exc, nickname, False, [lib_id])
 
     def place_footprint(
         self,
